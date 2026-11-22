@@ -6,7 +6,6 @@
 #include <opencv2/core/eigen.hpp>
 
 #include "armor.hpp"
-#include "motion_model.hpp"
 
 namespace auto_aim
 {
@@ -35,8 +34,6 @@ private:
   Eigen::Vector3d t_camera2gimbal_;
   Eigen::Matrix3d R_gimbal2world_;
 
-  motion_model::Camera camera() const;
-  void optimize_pose(Armor & armor) const;
 };
 
 }  // namespace auto_aim
