@@ -44,19 +44,41 @@ int main(int argc, char * argv[])
   // 初始化识别器、解算器、追踪器、瞄准器
   auto_buff::Buff_Detector detector(config_path);
   auto_buff::Solver solver(config_path);
-  auto_buff::SmallTarget target(config_path);
-  // auto_buff::BigTarget target;
+  auto_buff::SmallTarget small_target(config_path);
+  auto_buff::BigTarget big_target(config_path);
   auto_buff::Aimer aimer(config_path);
 
   cv::Mat img;
   Eigen::Quaterniond q;
   std::chrono::steady_clock::time_point t;
 
+  // 电控下发模式：0 IDLE / 1 AUTO_AIM / 2 SMALL_BUFF / 3 BIG_BUFF
+  // 本程序只响应打符：2 强制小符（SmallTarget），3 强制大符（BigTarget），
+  // 其余模式停控（control=false），防止调试时云台乱动。
+  io::GimbalMode last_gm = io::GimbalMode::IDLE;
+
   while (!exiter.exit()) {
     camera.read(img, t);
     q = gimbal.q(t);
     auto gs = gimbal.state();
     // recorder.record(img, q, t);
+
+    const auto gm = gimbal.mode();
+    if (gm != last_gm) {
+      tools::logger()->info("Switch to {}", gimbal.str(gm));
+      last_gm = gm;
+    }
+
+    auto_buff::Target * target = nullptr;
+    if (gm == io::GimbalMode::SMALL_BUFF)
+      target = &small_target;
+    else if (gm == io::GimbalMode::BIG_BUFF)
+      target = &big_target;
+
+    if (target == nullptr) {
+      gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
+      continue;
+    }
 
     // -------------- 打符核心逻辑 --------------
 
@@ -66,11 +88,13 @@ int main(int argc, char * argv[])
 
     solver.solve(power_runes);
 
-    target.get_target(power_runes, t);
+    target->get_target(power_runes, t);
 
-    auto target_copy = target;
+    // mpc_aim 内部会推进 target 状态（predict），先留一份预测前的 EKF 量，
+    // 供调试段做"当前帧 vs 预测"红蓝重投影对比（等价于原先的 target_copy）
+    const Eigen::VectorXd ekf_pre = target->ekf_x();
 
-    auto plan = aimer.mpc_aim(target_copy, t, gs, true);
+    auto plan = aimer.mpc_aim(*target, t, gs, true);
 
     gimbal.send(
       plan.control, plan.fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel,
@@ -98,21 +122,21 @@ int main(int argc, char * argv[])
       tools::draw_point(img, p.r_center, {0, 0, 255}, 3);
 
       // 重投影对比：需要跟踪状态；丢帧时没有当前角点，整段不画
-      if (p.pnp_ok && !target.is_unsolve()) {
+      if (p.pnp_ok && !target->is_unsolve()) {
         // 当前帧target更新后buff
-        auto Rxyz_in_world_now = target.point_buff2world(Eigen::Vector3d(0.0, 0.0, 0.0));
+        auto Rxyz_in_world_now = target->point_buff2world(Eigen::Vector3d(0.0, 0.0, 0.0));
         auto image_points =
-          solver.reproject_buff(Rxyz_in_world_now, target.ekf_x()[4], target.ekf_x()[5]);
+          solver.reproject_buff(Rxyz_in_world_now, target->ekf_x()[4], target->ekf_x()[5]);
         tools::draw_points(
           img, std::vector<cv::Point2f>(image_points.begin(), image_points.begin() + 4),
           {0, 255, 0});
         tools::draw_points(
           img, std::vector<cv::Point2f>(image_points.begin() + 4, image_points.end()), {0, 255, 0});
 
-        // buff瞄准位置(预测)
-        auto Rxyz_in_world_pre = target.point_buff2world(Eigen::Vector3d(0.0, 0.0, 0.0));
+        // buff瞄准位置(预测)：用 mpc_aim 推进前的 EKF 状态
+        auto Rxyz_in_world_pre = target->point_buff2world(Eigen::Vector3d(0.0, 0.0, 0.0));
         image_points =
-          solver.reproject_buff(Rxyz_in_world_pre, target_copy.ekf_x()[4], target_copy.ekf_x()[5]);
+          solver.reproject_buff(Rxyz_in_world_pre, ekf_pre[4], ekf_pre[5]);
         tools::draw_points(
           img, std::vector<cv::Point2f>(image_points.begin(), image_points.begin() + 4),
           {255, 0, 0});
@@ -122,8 +146,8 @@ int main(int argc, char * argv[])
     }
 
     // 观测器内部数据：只依赖“有跟踪状态”，丢帧期间曲线照常输出
-    if (!target.is_unsolve()) {
-      Eigen::VectorXd x = target.ekf_x();
+    if (!target->is_unsolve()) {
+      Eigen::VectorXd x = target->ekf_x();
       data["R_yaw"] = x[0];
       data["R_V_yaw"] = x[1];
       data["R_pitch"] = x[2];
@@ -137,7 +161,7 @@ int main(int argc, char * argv[])
         data["a"] = x[7];
         data["w"] = x[8];
         data["fi"] = x[9];
-        data["spd0"] = target.spd;
+        data["spd0"] = target->spd;
       }
     }
 
