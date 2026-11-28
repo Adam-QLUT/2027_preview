@@ -127,21 +127,14 @@ int main(int argc, char * argv[])
         auto Rxyz_in_world_now = target->point_buff2world(Eigen::Vector3d(0.0, 0.0, 0.0));
         auto image_points =
           solver.reproject_buff(Rxyz_in_world_now, target->ekf_x()[4], target->ekf_x()[5]);
-        tools::draw_points(
-          img, std::vector<cv::Point2f>(image_points.begin(), image_points.begin() + 4),
-          {0, 255, 0});
-        tools::draw_points(
-          img, std::vector<cv::Point2f>(image_points.begin() + 4, image_points.end()), {0, 255, 0});
+        // OBJECT_POINTS 现在是 4 角点（上/左/下/右），整组一次画出
+        tools::draw_points(img, image_points, {0, 255, 0});
 
         // buff瞄准位置(预测)：用 mpc_aim 推进前的 EKF 状态
         auto Rxyz_in_world_pre = target->point_buff2world(Eigen::Vector3d(0.0, 0.0, 0.0));
         image_points =
           solver.reproject_buff(Rxyz_in_world_pre, ekf_pre[4], ekf_pre[5]);
-        tools::draw_points(
-          img, std::vector<cv::Point2f>(image_points.begin(), image_points.begin() + 4),
-          {255, 0, 0});
-        tools::draw_points(
-          img, std::vector<cv::Point2f>(image_points.begin() + 4, image_points.end()), {255, 0, 0});
+        tools::draw_points(img, image_points, {255, 0, 0});
       }
     }
 
