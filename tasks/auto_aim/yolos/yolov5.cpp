@@ -133,7 +133,7 @@ std::optional<YOLOV5::AsyncResult> YOLOV5::detect_async(
   cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
   auto armors = parse(completed.scale, output, completed.image, completed.frame_count);
   return AsyncResult{
-    std::move(armors), completed.timestamp, completed.image, completed.frame_count};
+    std::move(armors), completed.timestamp, std::move(completed.image), completed.frame_count};
 }
 
 std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)

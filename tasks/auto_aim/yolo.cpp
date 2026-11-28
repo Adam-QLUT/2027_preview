@@ -3,6 +3,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "yolos/yolo11.hpp"
+#include "yolos/yolo26.hpp"
 #include "yolos/yolov5.hpp"
 #include "yolos/yolov8.hpp"
 
@@ -25,6 +26,10 @@ YOLO::YOLO(const std::string & config_path, bool debug)
     yolo_ = std::make_unique<YOLOV5>(config_path, debug);
   }
 
+  else if (yolo_name == "yolo26") {
+    yolo_ = std::make_unique<YOLO26>(config_path, debug);
+  }
+
   else {
     throw std::runtime_error("Unknown yolo name: " + yolo_name + "!");
   }
@@ -39,11 +44,19 @@ std::optional<YOLO::AsyncResult> YOLO::detect_async(
   const cv::Mat & img, std::chrono::steady_clock::time_point timestamp, int frame_count)
 {
   auto * yolov5 = dynamic_cast<YOLOV5 *>(yolo_.get());
-  if (yolov5 == nullptr) {
-    throw std::logic_error("Asynchronous inference is only implemented for YOLOv5");
+  if (yolov5 != nullptr) {
+    auto result = yolov5->detect_async(img, timestamp, frame_count);
+    if (!result) return std::nullopt;
+    return AsyncResult{
+      std::move(result->armors), result->timestamp, std::move(result->image), result->frame_count};
   }
 
-  auto result = yolov5->detect_async(img, timestamp, frame_count);
+  auto * yolo26 = dynamic_cast<YOLO26 *>(yolo_.get());
+  if (yolo26 == nullptr) {
+    throw std::logic_error("Asynchronous inference is only implemented for YOLOv5 and YOLO26");
+  }
+
+  auto result = yolo26->detect_async(img, timestamp, frame_count);
   if (!result) return std::nullopt;
   return AsyncResult{
     std::move(result->armors), result->timestamp, std::move(result->image), result->frame_count};
