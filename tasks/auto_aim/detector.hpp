@@ -2,6 +2,7 @@
 #define AUTO_AIM__DETECTOR_HPP
 
 #include <list>
+#include <memory>
 #include <opencv2/opencv.hpp>
 #include <string>
 #include <vector>
@@ -24,7 +25,8 @@ public:
   friend class YOLOV8;
 
 private:
-  Classifier classifier_;
+  std::string config_path_;
+  std::unique_ptr<Classifier> classifier_;
 
   double threshold_;
   double max_angle_error_;

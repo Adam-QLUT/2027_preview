@@ -1,6 +1,7 @@
 #include "target.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 
 #include "tools/logger.hpp"
@@ -11,11 +12,21 @@ namespace auto_aim
 namespace
 {
 constexpr double OUTPOST_RADIUS = 0.2765;                // m
-constexpr double OUTPOST_ROTATION_SPEED = 0.8 * CV_PI;  // 0.4 r/s
-constexpr double OUTPOST_DIRECTION_THRESHOLD = 2.0;     // rad/s
+constexpr double OUTPOST_ROTATION_SPEED = 0.6 * CV_PI;  // 0.3 r/s
+constexpr double OUTPOST_HEIGHT_Q = 1e-5;  // m^2/s, relative-height random walk
+constexpr double OUTPOST_CENTER_HEIGHT_Q = 1e-2;  // m^2/s, common height follows pose/PnP drift
 constexpr double OUTPOST_HEIGHT_ERROR_SCALE = 0.10;     // m
 constexpr double OUTPOST_HEIGHT_MIN = 0;              // m
 constexpr double OUTPOST_HEIGHT_MAX = 0.21;              // m
+constexpr double OUTPOST_PNP_MAX_GAP = 0.15;  // s
+constexpr double OUTPOST_PNP_WINDOW = 0.25;  // s, same-plate regression window
+constexpr double OUTPOST_PNP_MIN_SPAN = 0.12;  // s
+constexpr double OUTPOST_PNP_MIN_MOTION = 0.02;  // m
+constexpr double OUTPOST_PNP_MIN_SPEED = 0.08;  // m/s
+constexpr double OUTPOST_PNP_MAX_SPEED = 2.0 * OUTPOST_RADIUS * OUTPOST_ROTATION_SPEED;
+constexpr double OUTPOST_PNP_MAX_RMS = 0.02;  // m
+constexpr double OUTPOST_DIRECTION_CONFIRM_TIME = 0.18;  // s of consistent fitted motion
+constexpr double OUTPOST_DIRECTION_REVERSE_TIME = 0.30;  // s, stronger evidence to reverse
 }  // namespace
 
 Target::Target(
@@ -68,6 +79,7 @@ Target::Target(
 
   ekf_ = tools::ExtendedKalmanFilter(x0, P0, x_add);  //初始化滤波器（预测量、预测量协方差）
   enforce_outpost_radius();
+  update_outpost_direction({armor.xyz_in_world}, t);
 }
 
 Target::Target(double x, double vyaw, double radius, double h)
@@ -120,7 +132,7 @@ void Target::predict(double dt)
   double v1 = v1_, v2 = v2_;
   if (name == ArmorName::outpost) {
     v1 = 10;  // 前哨站加速度方差
-    v2 = (outpost_rotation_direction_ == 0) ? 200 : 0.1;
+    v2 = (outpost_rotation_direction_ == 0) ? 200 : 0.0;
   }
 
   auto a = dt * dt * dt * dt / 4;
@@ -143,6 +155,18 @@ void Target::predict(double dt)
   };
   // clang-format on
 
+  if (name == ArmorName::outpost) {
+    // Do not extrapolate vertical motion, but keep the common height responsive to
+    // pose/PnP drift. Relative plate heights adapt much more slowly (their own Q).
+    F(4, 5) = 0.0;
+    ekf_.x[5] = 0.0;
+    ekf_.P.row(5).setZero();
+    ekf_.P.col(5).setZero();
+    Q.block(4, 4, 2, 2).setZero();
+    Q(4, 4) = OUTPOST_CENTER_HEIGHT_Q * std::max(0.0, dt);
+    Q(9, 9) = Q(10, 10) = OUTPOST_HEIGHT_Q * std::max(0.0, dt);
+  }
+
   // 防止夹角求和出现异常值
   auto f = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
     Eigen::VectorXd x_prior = F * x;
@@ -150,9 +174,7 @@ void Target::predict(double dt)
     return x_prior;
   };
 
-  if (name == ArmorName::outpost && outpost_rotation_direction_ != 0) {
-    ekf_.x[7] = outpost_rotation_direction_ * OUTPOST_ROTATION_SPEED;
-  }
+  enforce_outpost_rotation_speed();
 
   ekf_.predict(F, Q, f);
   enforce_outpost_radius();
@@ -208,7 +230,7 @@ void Target::update(const Armor & armor)
   update_ypda(armor, id);
   enforce_outpost_radius();
   clamp_outpost_height_offsets();
-  lock_outpost_rotation_direction();
+  enforce_outpost_rotation_speed();
 }
 
 double Target::association_error(
@@ -349,19 +371,151 @@ bool Target::convergened()
   return is_converged_;
 }
 
-void Target::lock_outpost_rotation_direction()
+void Target::update_outpost_direction(
+  const std::vector<Eigen::Vector3d> & positions, std::chrono::steady_clock::time_point t)
 {
-  if (
-    name != ArmorName::outpost || outpost_rotation_direction_ != 0 || update_count_ <= 10 ||
-    std::abs(ekf_.x[7]) <= OUTPOST_DIRECTION_THRESHOLD)
+  if (name != ArmorName::outpost || armor_num_ != 3) return;
+  // Neither EKF updates of other plates nor planner predictions advance this clock.
+  if (outpost_position_valid_ && t <= outpost_position_time_) return;
+
+  std::vector<Eigen::Vector2d> candidates;
+  for (const auto & position : positions) {
+    if (position.allFinite() && position.head<2>().norm() > 0.5)
+      candidates.push_back(position.head<2>());
+  }
+  if (candidates.empty()) return;
+
+  auto publish = [&]() {
+    ekf_.data["outpost_direction"] = outpost_rotation_direction_;
+    ekf_.data["outpost_direction_candidate"] = outpost_direction_candidate_;
+    ekf_.data["outpost_direction_evidence_s"] = outpost_direction_evidence_;
+  };
+  auto reset_evidence = [&]() {
+    outpost_direction_candidate_ = 0;
+    outpost_direction_evidence_ = 0.0;
+    outpost_last_trend_ = 0;
+  };
+  auto start_segment = [&](const Eigen::Vector2d & position) {
+    outpost_position_history_.clear();
+    outpost_position_history_.emplace_back(t, position);
+    outpost_previous_position_ = position;
+    outpost_position_time_ = t;
+    outpost_position_valid_ = true;
+    // Fixed within this segment: projecting p on its own per-frame tangent is zero.
+    outpost_right_axis_ = Eigen::Vector2d(position.y(), -position.x()).normalized();
+    outpost_last_trend_ = 0;
+  };
+  const auto nearest = *std::min_element(
+    candidates.begin(), candidates.end(),
+    [](const auto & a, const auto & b) { return a.squaredNorm() < b.squaredNorm(); });
+  ekf_.data["outpost_pnp_lateral_velocity"] = 0.0;
+  ekf_.data["outpost_pnp_fit_rms"] = 0.0;
+  ekf_.data["outpost_pnp_switch"] = 0.0;
+  const double dt = outpost_position_valid_ ? tools::delta_time(t, outpost_position_time_) : 0.0;
+  if (!outpost_position_valid_ || dt > OUTPOST_PNP_MAX_GAP) {
+    reset_evidence();
+    start_segment(nearest);
+    publish();
     return;
+  }
 
-  outpost_rotation_direction_ = ekf_.x[7] > 0 ? 1 : -1;
-  ekf_.x[7] = outpost_rotation_direction_ * OUTPOST_ROTATION_SPEED;
+  // Depth is noisier than lateral PnP position. Keep continuity without relying
+  // on EKF plate IDs, which can themselves be wrong before direction is known.
+  const Eigen::Vector2d forward(-outpost_right_axis_.y(), outpost_right_axis_.x());
+  auto continuity_error = [&](const Eigen::Vector2d & position) {
+    const Eigen::Vector2d delta = position - outpost_previous_position_;
+    return std::hypot(delta.dot(outpost_right_axis_), 0.2 * delta.dot(forward));
+  };
+  const auto selected = *std::min_element(
+    candidates.begin(), candidates.end(),
+    [&](const auto & a, const auto & b) { return continuity_error(a) < continuity_error(b); });
+  const double max_step = 0.06 + 1.5 * OUTPOST_RADIUS * OUTPOST_ROTATION_SPEED * dt;
+  if (continuity_error(selected) > max_step) {
+    const double jump = (nearest - outpost_previous_position_).dot(outpost_right_axis_);
+    const int jump_direction = jump < 0.0 ? 1 : -1;
+    const bool confirms_trend = std::abs(jump) > 0.12 &&
+      std::abs(jump) < 2.0 * OUTPOST_RADIUS + 0.12 && jump_direction == outpost_last_trend_;
+    // A jump can preserve existing trend evidence, but never establish direction.
+    if (!confirms_trend) reset_evidence();
+    ekf_.data["outpost_pnp_switch"] = confirms_trend ? jump_direction : 0;
+    start_segment(nearest);
+    publish();
+    return;
+  }
 
-  // Once the random direction is identified, the known outpost speed is exact.
-  ekf_.P.row(7).setZero();
-  ekf_.P.col(7).setZero();
+  outpost_previous_position_ = selected;
+  outpost_position_time_ = t;
+  outpost_position_history_.emplace_back(t, selected);
+  while (tools::delta_time(t, outpost_position_history_.front().first) > OUTPOST_PNP_WINDOW)
+    outpost_position_history_.pop_front();
+  const auto & first = outpost_position_history_.front();
+  const double span = tools::delta_time(t, first.first);
+  if (outpost_position_history_.size() < 5 || span < OUTPOST_PNP_MIN_SPAN) {
+    publish();
+    return;
+  }
+
+  double mean_time = 0.0, mean_position = 0.0;
+  for (const auto & sample : outpost_position_history_) {
+    mean_time += tools::delta_time(sample.first, first.first);
+    mean_position += (sample.second - first.second).dot(outpost_right_axis_);
+  }
+  mean_time /= outpost_position_history_.size();
+  mean_position /= outpost_position_history_.size();
+  double covariance = 0.0, time_variance = 0.0;
+  for (const auto & sample : outpost_position_history_) {
+    const double sample_time = tools::delta_time(sample.first, first.first) - mean_time;
+    const double lateral = (sample.second - first.second).dot(outpost_right_axis_) - mean_position;
+    covariance += sample_time * lateral;
+    time_variance += sample_time * sample_time;
+  }
+  const double slope = covariance / time_variance;
+  double squared_error = 0.0;
+  for (const auto & sample : outpost_position_history_) {
+    const double residual = (sample.second - first.second).dot(outpost_right_axis_) -
+      mean_position - slope * (tools::delta_time(sample.first, first.first) - mean_time);
+    squared_error += residual * residual;
+  }
+  const double rms = std::sqrt(squared_error / outpost_position_history_.size());
+  const double motion = (selected - first.second).dot(outpost_right_axis_);
+  ekf_.data["outpost_pnp_lateral_velocity"] = slope;
+  ekf_.data["outpost_pnp_fit_rms"] = rms;
+  if (std::abs(slope) < OUTPOST_PNP_MIN_SPEED || std::abs(slope) > OUTPOST_PNP_MAX_SPEED ||
+      std::abs(motion) < OUTPOST_PNP_MIN_MOTION ||
+      slope * motion <= 0.0 || rms > OUTPOST_PNP_MAX_RMS) {
+    reset_evidence();
+    publish();
+    return;
+  }
+
+  // p = center - r(cos(a), sin(a)): visible front plates move right for positive omega.
+  const int direction = slope > 0.0 ? 1 : -1;
+  outpost_last_trend_ = direction;
+  if (outpost_direction_candidate_ != direction) {
+    outpost_direction_candidate_ = direction;
+    outpost_direction_evidence_ = 0.0;
+  }
+  outpost_direction_evidence_ += dt;
+  const double required = outpost_rotation_direction_ == 0 ?
+    OUTPOST_DIRECTION_CONFIRM_TIME : OUTPOST_DIRECTION_REVERSE_TIME;
+  outpost_direction_evidence_ = std::min(outpost_direction_evidence_, required);
+  if (outpost_direction_evidence_ >= required && outpost_rotation_direction_ != direction) {
+    tools::logger()->info(
+      "[Target][Outpost] PnP direction {} -> {}, lateral speed={:.3f} m/s",
+      outpost_rotation_direction_, direction, slope);
+    outpost_rotation_direction_ = direction;
+  }
+  enforce_outpost_rotation_speed();
+  publish();
+}
+
+void Target::enforce_outpost_rotation_speed()
+{
+  if (name == ArmorName::outpost && outpost_rotation_direction_ != 0) {
+    ekf_.x[7] = outpost_rotation_direction_ * OUTPOST_ROTATION_SPEED;
+    ekf_.P.row(7).setZero();
+    ekf_.P.col(7).setZero();
+  }
 }
 
 // 计算出装甲板中心的坐标（考虑长短轴和高度差）

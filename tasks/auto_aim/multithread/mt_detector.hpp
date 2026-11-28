@@ -6,7 +6,7 @@
 #include <openvino/openvino.hpp>
 #include <tuple>
 
-#include "tasks/auto_aim/yolos/yolov5.hpp"
+#include "tasks/auto_aim/yolo.hpp"
 #include "tools/logger.hpp"
 #include "tools/thread_safe_queue.hpp"
 
@@ -30,10 +30,14 @@ private:
   ov::Core core_;
   ov::CompiledModel compiled_model_;
   std::string device_;
+  bool is_yolo26_ = false;
+  bool use_roi_ = false;
+  cv::Rect roi_;
   YOLO yolo_;
 
   tools::ThreadSafeQueue<
-    std::tuple<cv::Mat, std::chrono::steady_clock::time_point, ov::InferRequest>>
+    std::tuple<
+      cv::Mat, cv::Mat, double, std::chrono::steady_clock::time_point, ov::InferRequest>>
     queue_{16, [] { tools::logger()->debug("[MultiThreadDetector] queue is full!"); }};
 };
 

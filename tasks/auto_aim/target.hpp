@@ -4,9 +4,11 @@
 #include <Eigen/Dense>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <optional>
 #include <queue>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "armor.hpp"
@@ -33,6 +35,9 @@ public:
   void predict(std::chrono::steady_clock::time_point t);
   void predict(double dt);
   void update(const Armor & armor);
+  // One batch per image timestamp, containing IMU-compensated PnP positions.
+  void update_outpost_direction(
+    const std::vector<Eigen::Vector3d> & positions, std::chrono::steady_clock::time_point t);
 
   Eigen::VectorXd ekf_x() const;
   const tools::ExtendedKalmanFilter & ekf() const;
@@ -63,7 +68,16 @@ private:
   std::chrono::steady_clock::time_point t_;
 
   void update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
-  void lock_outpost_rotation_direction();
+  void enforce_outpost_rotation_speed();
+  bool outpost_position_valid_ = false;
+  std::chrono::steady_clock::time_point outpost_position_time_;
+  Eigen::Vector2d outpost_previous_position_ = Eigen::Vector2d::Zero();
+  Eigen::Vector2d outpost_right_axis_ = Eigen::Vector2d::Zero();
+  std::deque<std::pair<std::chrono::steady_clock::time_point, Eigen::Vector2d>>
+    outpost_position_history_;
+  int outpost_direction_candidate_ = 0;
+  int outpost_last_trend_ = 0;
+  double outpost_direction_evidence_ = 0.0;
   void enforce_outpost_radius();
   void initialize_outpost_height(const Armor & armor, int id);
   void clamp_outpost_height_offsets();

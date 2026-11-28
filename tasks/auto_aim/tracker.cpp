@@ -266,31 +266,21 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
 {
   target_.predict(t);
 
-  int found_count = 0;
-  double min_x = 1e10;  // 画面最左侧
-  for (const auto & armor : armors) {
-    if (armor.name != target_.name || armor.type != target_.armor_type) continue;
-    found_count++;
-    min_x = armor.center.x < min_x ? armor.center.x : min_x;
-  }
-
-  if (found_count == 0) return false;
-
-  int solved_count = 0;
+  std::vector<Armor *> solved_armors;
+  std::vector<Eigen::Vector3d> positions;
   for (auto & armor : armors) {
-    if (
-      armor.name != target_.name || armor.type != target_.armor_type
-      //  || armor.center.x != min_x
-    )
-      continue;
+    if (armor.name != target_.name || armor.type != target_.armor_type) continue;
 
     if (!solver_.solve(armor)) continue;
-
-    target_.update(armor);
-    solved_count++;
+    solved_armors.push_back(&armor);
+    positions.push_back(armor.xyz_in_world);
   }
 
-  return solved_count > 0;
+  // Direction consumes one timestamped PnP batch; EKF may still fuse every plate.
+  target_.update_outpost_direction(positions, t);
+  for (const auto * armor : solved_armors) target_.update(*armor);
+
+  return !solved_armors.empty();
 }
 
 }  // namespace auto_aim

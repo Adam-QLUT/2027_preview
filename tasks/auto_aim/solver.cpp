@@ -1,6 +1,5 @@
 #include "solver.hpp"
 
-#include <ceres/ceres.h>
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
@@ -31,33 +30,6 @@ const std::vector<cv::Point3f> SMALL_ARMOR_POINTS{
   {0, -SMALL_ARMOR_WIDTH / 2, LIGHTBAR_LENGTH / 2},
   {0, -SMALL_ARMOR_WIDTH / 2, -LIGHTBAR_LENGTH / 2},
   {0, SMALL_ARMOR_WIDTH / 2, -LIGHTBAR_LENGTH / 2}};
-
-namespace
-{
-struct PixelResidual
-{
-  motion_model::Camera camera;
-  ArmorType type;
-  std::vector<cv::Point2f> pixels;
-  double mounting_pitch;
-
-  template <typename T>
-  bool operator()(const T * parameters, T * residuals) const
-  {
-    auto pose = Eigen::Transform<T, 3, Eigen::Isometry>::Identity();
-    pose.translation() << parameters[0], parameters[1], parameters[2];
-    pose.linear() = motion_model::rotation(parameters[3], parameters[4], parameters[5]) *
-      motion_model::rotation(T(0), T(mounting_pitch));
-    std::array<Eigen::Matrix<T, 2, 1>, 4> projected;
-    if (!camera.project(pose, type, projected)) return false;
-    for (int i = 0; i < 4; ++i) {
-      residuals[2 * i] = projected[i].x() - T(pixels[i].x);
-      residuals[2 * i + 1] = projected[i].y() - T(pixels[i].y);
-    }
-    return true;
-  }
-};
-}  // namespace
 
 Solver::Solver(const std::string & config_path) : R_gimbal2world_(Eigen::Matrix3d::Identity())
 {
@@ -145,18 +117,7 @@ bool Solver::solve(Armor & armor) const
   armor.ypd_in_world = tools::xyz2ypd(armor.xyz_in_world);
 
   armor.yaw_raw = armor.ypr_in_world[0];
-  optimize_pose(armor);
   return true;
-}
-
-motion_model::Camera Solver::camera() const
-{
-  motion_model::Camera result;
-  cv::cv2eigen(camera_matrix_, result.matrix);
-  for (int i = 0; i < 5; ++i) result.distortion[i] = distort_coeffs_.at<double>(0, i);
-  result.R_world2camera = R_camera2gimbal_.transpose() * R_gimbal2world_.transpose();
-  result.t_world2camera = -R_camera2gimbal_.transpose() * t_camera2gimbal_;
-  return result;
 }
 
 std::vector<cv::Point2f> Solver::reproject_armor(
@@ -196,48 +157,6 @@ std::vector<cv::Point2f> Solver::reproject_armor(
   const auto & object_points = (type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
   cv::projectPoints(object_points, rvec, tvec, camera_matrix_, distort_coeffs_, image_points);
   return image_points;
-}
-
-void Solver::optimize_pose(Armor & armor) const
-{
-  const bool fixed_tilt = armor.name == ArmorName::outpost || armor.name == ArmorName::base;
-  const double mounting_pitch = motion_model::armor_pitch(armor.name);
-  const Eigen::Matrix3d car_rotation = tools::rotation_matrix(armor.ypr_in_world) *
-    motion_model::rotation(0.0, -mounting_pitch);
-  const Eigen::Vector3d car_ypr = tools::eulers(car_rotation, 2, 1, 0);
-  double parameters[6] = {armor.xyz_in_world.x(), armor.xyz_in_world.y(), armor.xyz_in_world.z(),
-                          fixed_tilt ? armor.ypr_in_world[0] : car_ypr[0],
-                          fixed_tilt ? 0.0 : car_ypr[1], fixed_tilt ? 0.0 : car_ypr[2]};
-  ceres::Problem problem;
-  problem.AddResidualBlock(
-    new ceres::AutoDiffCostFunction<PixelResidual, 8, 6>(
-      new PixelResidual{camera(), armor.type, armor.points, mounting_pitch}),
-    nullptr, parameters);
-  if (fixed_tilt) {
-    problem.SetManifold(parameters, new ceres::SubsetManifold(6, {4, 5}));
-  } else {
-    for (int index : {4, 5}) {
-      problem.SetParameterLowerBound(parameters, index, -CV_PI / 4.0);
-      problem.SetParameterUpperBound(parameters, index, CV_PI / 4.0);
-      parameters[index] = std::clamp(parameters[index], -CV_PI / 4.0, CV_PI / 4.0);
-    }
-  }
-  ceres::Solver::Options options;
-  options.linear_solver_type = ceres::DENSE_QR;
-  options.max_num_iterations = 20;
-  options.minimizer_progress_to_stdout = false;
-  ceres::Solver::Summary summary;
-  ceres::Solve(options, &problem, &summary);
-  if (!summary.IsSolutionUsable()) return;
-
-  armor.xyz_in_world << parameters[0], parameters[1], parameters[2];
-  armor.xyz_in_gimbal = R_gimbal2world_.transpose() * armor.xyz_in_world;
-  armor.ypd_in_world = tools::xyz2ypd(armor.xyz_in_world);
-  const Eigen::Matrix3d R_armor2world =
-    motion_model::rotation(parameters[3], parameters[4], parameters[5]) *
-    motion_model::rotation(0.0, mounting_pitch);
-  armor.ypr_in_world = tools::eulers(R_armor2world, 2, 1, 0);
-  armor.ypr_in_gimbal = tools::eulers(R_gimbal2world_.transpose() * R_armor2world, 2, 1, 0);
 }
 
 // 世界坐标到像素坐标的转换

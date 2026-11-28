@@ -11,7 +11,7 @@
 namespace auto_aim
 {
 Detector::Detector(const std::string & config_path, bool debug)
-: classifier_(config_path), debug_(debug)
+: config_path_(config_path), debug_(debug)
 {
   auto yaml = YAML::LoadFile(config_path);
 
@@ -32,6 +32,8 @@ Detector::Detector(const std::string & config_path, bool debug)
 
 std::list<Armor> Detector::detect(const cv::Mat & bgr_img, int frame_count)
 {
+  if (!classifier_) classifier_ = std::make_unique<Classifier>(config_path_);
+
   // 彩色图转灰度图
   cv::Mat gray_img;
   cv::cvtColor(bgr_img, gray_img, cv::COLOR_BGR2GRAY);
@@ -72,7 +74,7 @@ std::list<Armor> Detector::detect(const cv::Mat & bgr_img, int frame_count)
       if (!check_geometry(armor)) continue;
 
       armor.pattern = get_pattern(bgr_img, armor);
-      classifier_.classify(armor);
+      classifier_->classify(armor);
       if (!check_name(armor)) continue;
 
       armor.type = get_type(armor);
@@ -121,34 +123,24 @@ std::list<Armor> Detector::detect(const cv::Mat & bgr_img, int frame_count)
 
 bool Detector::detect(Armor & armor, const cv::Mat & bgr_img)
 {
-  // 取得四个角点
-  auto tl = armor.points[0];
-  auto tr = armor.points[1];
-  auto br = armor.points[2];
-  auto bl = armor.points[3];
-  // 计算向量和调整后的点
-  auto lt2b = bl - tl;
-  auto rt2b = br - tr;
-  auto tl1 = (tl + bl) / 2 - lt2b;
-  auto bl1 = (tl + bl) / 2 + lt2b;
-  auto br1 = (tr + br) / 2 + rt2b;
-  auto tr1 = (tr + br) / 2 - rt2b;
-  auto tl2tr = tr1 - tl1;
-  auto bl2br = br1 - bl1;
-  auto tl2 = (tl1 + tr) / 2 - 0.75 * tl2tr;
-  auto tr2 = (tl1 + tr) / 2 + 0.75 * tl2tr;
-  auto bl2 = (bl1 + br) / 2 - 0.75 * bl2br;
-  auto br2 = (bl1 + br) / 2 + 0.75 * bl2br;
-  // 构造新的四个角点
-  std::vector<cv::Point> points = {tl2, tr2, br2, bl2};
-  auto armor_rotaterect = cv::minAreaRect(points);
-  cv::Rect boundingBox = armor_rotaterect.boundingRect();
-  // 检查boundingBox是否超出图像边界
-  if (
-    boundingBox.x < 0 || boundingBox.y < 0 || boundingBox.x + boundingBox.width > bgr_img.cols ||
-    boundingBox.y + boundingBox.height > bgr_img.rows) {
-    return false;
-  }
+  if (bgr_img.empty() || armor.points.size() != 4) return false;
+
+  const auto model_box = cv::boundingRect(armor.points);
+  if (model_box.width <= 0 || model_box.height <= 0) return false;
+
+  const int pad_x = static_cast<int>(std::ceil(model_box.width * 0.1));
+  const int pad_y = static_cast<int>(std::ceil(model_box.height * 0.1));
+  const int x1 = std::max(0, model_box.x - pad_x);
+  const int y1 = std::max(0, model_box.y - pad_y);
+  const int x2 = std::min(bgr_img.cols, model_box.x + model_box.width + pad_x);
+  const int y2 = std::min(bgr_img.rows, model_box.y + model_box.height + pad_y);
+  if (x2 <= x1 || y2 <= y1) return false;
+
+  const cv::Rect boundingBox(x1, y1, x2 - x1, y2 - y1);
+  const auto tl = armor.points[0];
+  const auto tr = armor.points[1];
+  const auto br = armor.points[2];
+  const auto bl = armor.points[3];
 
   // 在图像上裁剪出这个矩形区域（ROI）
   cv::Mat armor_roi = bgr_img(boundingBox);
@@ -176,7 +168,7 @@ bool Detector::detect(Armor & armor, const cv::Mat & bgr_img)
     if (!check_geometry(lightbar)) continue;
 
     lightbar.color = get_color(bgr_img, contour);
-    // lightbar_points_corrector(lightbar, gray_img); //关闭PCA
+    //lightbar_points_corrector(lightbar, gray_img); //关闭PCA
     lightbars.emplace_back(lightbar);
     lightbar_id += 1;
   }
@@ -186,48 +178,32 @@ bool Detector::detect(Armor & armor, const cv::Mat & bgr_img)
   // 将灯条从左到右排序
   lightbars.sort([](const Lightbar & a, const Lightbar & b) { return a.center.x < b.center.x; });
 
-  // 计算与 tl_roi, bl_roi 和 br_roi, tr_roi 距离最近的灯条
+  // Match distinct left/right lightbars to the model's four corners.
+  const cv::Point2f roi_offset(boundingBox.x, boundingBox.y);
   Lightbar * closest_left_lightbar = nullptr;
   Lightbar * closest_right_lightbar = nullptr;
-  float min_distance_tl_bl = std::numeric_limits<float>::max();
-  float min_distance_br_tr = std::numeric_limits<float>::max();
-  for (auto & lightbar : lightbars) {
-    float distance_tl_bl =
-      cv::norm(tl - (lightbar.top + cv::Point2f(boundingBox.x, boundingBox.y))) +
-      cv::norm(bl - (lightbar.bottom + cv::Point2f(boundingBox.x, boundingBox.y)));
-    if (distance_tl_bl < min_distance_tl_bl) {
-      min_distance_tl_bl = distance_tl_bl;
-      closest_left_lightbar = &lightbar;
-    }
-    float distance_br_tr =
-      cv::norm(br - (lightbar.bottom + cv::Point2f(boundingBox.x, boundingBox.y))) +
-      cv::norm(tr - (lightbar.top + cv::Point2f(boundingBox.x, boundingBox.y)));
-    if (distance_br_tr < min_distance_br_tr) {
-      min_distance_br_tr = distance_br_tr;
-      closest_right_lightbar = &lightbar;
+  double best_match_error = std::numeric_limits<double>::max();
+  for (auto left = lightbars.begin(); left != lightbars.end(); ++left) {
+    for (auto right = std::next(left); right != lightbars.end(); ++right) {
+      const double match_error =
+        cv::norm(tl - (left->top + roi_offset)) + cv::norm(bl - (left->bottom + roi_offset)) +
+        cv::norm(tr - (right->top + roi_offset)) + cv::norm(br - (right->bottom + roi_offset));
+      if (match_error < best_match_error) {
+        best_match_error = match_error;
+        closest_left_lightbar = &*left;
+        closest_right_lightbar = &*right;
+      }
     }
   }
 
-  // tools::logger()->debug(
-  // "min_distance_br_tr + min_distance_tl_bl is {}", min_distance_br_tr + min_distance_tl_bl);
-  // std::vector<cv::Point2f> points2f{
-  //   closest_left_lightbar->top, closest_left_lightbar->bottom, closest_right_lightbar->bottom,
-  //   closest_right_lightbar->top};
-  // tools::draw_points(armor_roi, points2f, {0, 0, 255}, 2);
-  // cv::imshow("armor_roi", armor_roi);
+  if (!closest_left_lightbar || !closest_right_lightbar) return false;
 
-  if (
-    closest_left_lightbar && closest_right_lightbar &&
-    min_distance_br_tr + min_distance_tl_bl < 15) {
-    // 将四个点从armor_roi坐标系转换到原始图像坐标系
-    armor.points[0] = closest_left_lightbar->top + cv::Point2f(boundingBox.x, boundingBox.y);
-    armor.points[1] = closest_right_lightbar->top + cv::Point2f(boundingBox.x, boundingBox.y);
-    armor.points[2] = closest_right_lightbar->bottom + cv::Point2f(boundingBox.x, boundingBox.y);
-    armor.points[3] = closest_left_lightbar->bottom + cv::Point2f(boundingBox.x, boundingBox.y);
-    return true;
-  }
-
-  return false;
+  // Disabled legacy rejection gate: min_distance_br_tr + min_distance_tl_bl < 15.
+  armor.points[0] = closest_left_lightbar->top + roi_offset;
+  armor.points[1] = closest_right_lightbar->top + roi_offset;
+  armor.points[2] = closest_right_lightbar->bottom + roi_offset;
+  armor.points[3] = closest_left_lightbar->bottom + roi_offset;
+  return true;
 }
 
 bool Detector::check_geometry(const Lightbar & lightbar) const
