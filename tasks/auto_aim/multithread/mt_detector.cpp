@@ -15,6 +15,13 @@ MultiThreadDetector::MultiThreadDetector(const std::string & config_path, bool d
 {
   auto yaml = YAML::LoadFile(config_path);
   auto yolo_name = yaml["yolo_name"].as<std::string>();
+  is_yolo26_ = yolo_name == "yolo26";
+  if (is_yolo26_) {
+    use_roi_ = yaml["use_roi"].as<bool>();
+    roi_ = cv::Rect(
+      yaml["roi"]["x"].as<int>(), yaml["roi"]["y"].as<int>(), yaml["roi"]["width"].as<int>(),
+      yaml["roi"]["height"].as<int>());
+  }
   auto variant = yaml["yolov5_variant"] ? yaml["yolov5_variant"].as<std::string>() : "original";
   auto model_key = yolo_name + "_model_path";
   if (yolo_name == "yolov5" && variant == "yolov5n") {
@@ -50,16 +57,30 @@ MultiThreadDetector::MultiThreadDetector(const std::string & config_path, bool d
 
 void MultiThreadDetector::push(cv::Mat img, std::chrono::steady_clock::time_point t)
 {
-  auto x_scale = static_cast<double>(640) / img.rows;
-  auto y_scale = static_cast<double>(640) / img.cols;
-  auto scale = std::min(x_scale, y_scale);
-  auto h = std::min(640, static_cast<int>(std::round(img.rows * scale)));
-  auto w = std::min(640, static_cast<int>(std::round(img.cols * scale)));
+  cv::Mat inference_img = img;
+  if (is_yolo26_ && use_roi_) {
+    auto roi = roi_;
+    if (roi.width == -1) roi.width = img.cols - roi.x;
+    if (roi.height == -1) roi.height = img.rows - roi.y;
+    if (
+      roi.x < 0 || roi.y < 0 || roi.width <= 0 || roi.height <= 0 || roi.x + roi.width > img.cols ||
+      roi.y + roi.height > img.rows) {
+      throw std::runtime_error("Invalid YOLO26 ROI for input image");
+    }
+    inference_img = img(roi);
+  }
 
-  // Keep multi-threaded inference consistent with Infantry-v5n letterbox.
-  auto input = cv::Mat(640, 640, CV_8UC3, cv::Scalar(124, 124, 124));
+  auto x_scale = static_cast<double>(640) / inference_img.rows;
+  auto y_scale = static_cast<double>(640) / inference_img.cols;
+  auto scale = std::min(x_scale, y_scale);
+  auto h = std::min(640, static_cast<int>(std::round(inference_img.rows * scale)));
+  auto w = std::min(640, static_cast<int>(std::round(inference_img.cols * scale)));
+
+  // Match the Ultralytics YOLO26 export's default letterbox padding.
+  auto pad_value = is_yolo26_ ? 114 : 124;
+  auto input = cv::Mat(640, 640, CV_8UC3, cv::Scalar(pad_value, pad_value, pad_value));
   auto roi = cv::Rect((640 - w) / 2, (640 - h) / 2, w, h);
-  cv::resize(img, input(roi), {w, h});
+  cv::resize(inference_img, input(roi), {w, h});
 
   auto input_port = compiled_model_.input();
   auto infer_request = compiled_model_.create_infer_request();
@@ -67,22 +88,20 @@ void MultiThreadDetector::push(cv::Mat img, std::chrono::steady_clock::time_poin
 
   infer_request.set_input_tensor(input_tensor);
   infer_request.start_async();
-  queue_.push({img.clone(), t, std::move(infer_request)});
+  queue_.push({img.clone(), input, scale, t, std::move(infer_request)});
 }
 
 std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> MultiThreadDetector::pop()
 {
-  auto [img, t, infer_request] = queue_.pop();
+  auto [img, input, scale, t, infer_request] = queue_.pop();
+  (void)input;
   infer_request.wait();
 
   // postprocess
   auto output_tensor = infer_request.get_output_tensor();
   auto output_shape = output_tensor.get_shape();
   cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
-  auto x_scale = static_cast<double>(640) / img.rows;
-  auto y_scale = static_cast<double>(640) / img.cols;
-  auto scale = std::min(x_scale, y_scale);
-  auto armors = yolo_.postprocess(scale, output, img, 0);  //暂不支持ROI
+  auto armors = yolo_.postprocess(scale, output, img, 0);
 
   return {std::move(armors), t};
 }
@@ -90,17 +109,15 @@ std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> MultiThreadD
 std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point>
 MultiThreadDetector::debug_pop()
 {
-  auto [img, t, infer_request] = queue_.pop();
+  auto [img, input, scale, t, infer_request] = queue_.pop();
+  (void)input;
   infer_request.wait();
 
   // postprocess
   auto output_tensor = infer_request.get_output_tensor();
   auto output_shape = output_tensor.get_shape();
   cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
-  auto x_scale = static_cast<double>(640) / img.rows;
-  auto y_scale = static_cast<double>(640) / img.cols;
-  auto scale = std::min(x_scale, y_scale);
-  auto armors = yolo_.postprocess(scale, output, img, 0);  //暂不支持ROI
+  auto armors = yolo_.postprocess(scale, output, img, 0);
 
   return {img, std::move(armors), t};
 }
