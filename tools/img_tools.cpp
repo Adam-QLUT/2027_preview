@@ -10,6 +10,9 @@ void draw_point(cv::Mat & img, const cv::Point & point, const cv::Scalar & color
 void draw_points(
   cv::Mat & img, const std::vector<cv::Point> & points, const cv::Scalar & color, int thickness)
 {
+  // cv::drawContours 对空轮廓会触发 reader.ptr != NULL 断言并 terminate，直接跳过
+  if (points.empty()) return;
+
   std::vector<std::vector<cv::Point>> contours = {points};
   cv::drawContours(img, contours, -1, color, thickness);
 }
