@@ -71,6 +71,8 @@ outpost_max_temp_lost_count: 75 #前哨最大临时丢失帧数
 #####-----aimer参数-----#####
 yaw_offset: 0.9 # degree 偏置 (原-0.6偏左,右移0.9)
 pitch_offset: 3 # degree (原2偏高,降低1.2)
+fire_gap_time: 0.600 # s 两发子弹最小间隔，按哨兵实际射速调
+predict_time: 0.100  # s 预测时间
 comming_angle: 47
 leaving_angle: 16
 left_yaw_offset: 1 

@@ -78,14 +78,17 @@ int main(int argc, char * argv[])
     nlohmann::json data;
 
     // buff原始观测数据 + 检测点绘制：只依赖“本帧有检测”
+    data["pnp_ok"] = power_runes.has_value() && power_runes->pnp_ok;
     if (power_runes.has_value()) {
       auto & p = power_runes.value();
-      data["buff_R_yaw"] = p.ypd_in_world[0];
-      data["buff_R_pitch"] = p.ypd_in_world[1];
-      data["buff_R_dis"] = p.ypd_in_world[2];
-      data["buff_yaw"] = p.ypr_in_world[0] * 57.3;
-      data["buff_pitch"] = p.ypr_in_world[1] * 57.3;
-      data["buff_roll"] = p.ypr_in_world[2] * 57.3;
+      if (p.pnp_ok) {
+        data["buff_R_yaw"] = p.blade_ypd_in_world[0];
+        data["buff_R_pitch"] = p.blade_ypd_in_world[1];
+        data["buff_R_dis"] = p.blade_ypd_in_world[2];
+        data["buff_yaw"] = p.ypr_in_world[0] * 57.3;
+        data["buff_pitch"] = p.ypr_in_world[1] * 57.3;
+        data["buff_roll"] = p.ypr_in_world[2] * 57.3;
+      }
 
       // 显示
       for (int i = 0; i < 4; i++) tools::draw_point(img, p.target().points[i]);
@@ -93,7 +96,7 @@ int main(int argc, char * argv[])
       tools::draw_point(img, p.r_center, {0, 0, 255}, 3);
 
       // 重投影对比：需要跟踪状态；丢帧时没有当前角点，整段不画
-      if (!target.is_unsolve()) {
+      if (p.pnp_ok && !target.is_unsolve()) {
         // 当前帧target更新后buff
         auto Rxyz_in_world_now = target.point_buff2world(Eigen::Vector3d(0.0, 0.0, 0.0));
         auto image_points =
