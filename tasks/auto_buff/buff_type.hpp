@@ -68,6 +68,14 @@ public:
   // target 用它区分"检测到但解算失败"的脏帧（此时 pose_camera 仍是单位阵、xyz 全 0）。
   bool pnp_ok = false;
 
+  // 网络给出的符叶类别（对齐 RP-26Rune 语义）：
+  //   0 = 未激活，1 = 小符已激活，2 = 大符已激活，-1 = 未填充
+  // 注意 FanBlade::type 会被 PowerRune 构造函数改写成 _target，故单靠 type
+  // 无法区分"未激活/已激活"，下游请用本字段（或 is_inactive()）判断阶段。
+  int class_id = -1;
+
+  bool is_inactive() const { return class_id == 0; }
+
   // ---- 双候选支持（大符相位引擎 RP-26Rune 迁移配套）----
   // 同帧检测到的副候选扇叶（像素四角 top/left/bottom/right，与主候选同类别）。
   // 大符两叶短暂同亮的切换期出现；detector 收集、solver 推算 3D。

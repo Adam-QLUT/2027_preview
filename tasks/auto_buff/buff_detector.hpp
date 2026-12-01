@@ -34,6 +34,9 @@ private:
   int lose_;                 // 丢失的次数
   bool net_error_logged_ = false;  // 推理异常只报一次，避免刷屏
   int last_class_id_ = -2;         // 上一次选中的类别，变化时打一行日志
+  // 大/小符模式（对应 RP-26Rune 的 AimMode：0=any 不过滤，1=小符，2=大符）
+  // 来自配置 rune_model.mode: "any"(默认) | "small" | "big"
+  int rune_mode_ = 0;
   std::optional<PowerRune> last_powerrune_ = std::nullopt;
 };
 }  // namespace auto_buff
