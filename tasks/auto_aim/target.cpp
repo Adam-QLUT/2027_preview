@@ -27,6 +27,11 @@ constexpr double OUTPOST_PNP_MAX_SPEED = 2.0 * OUTPOST_RADIUS * OUTPOST_ROTATION
 constexpr double OUTPOST_PNP_MAX_RMS = 0.02;  // m
 constexpr double OUTPOST_DIRECTION_CONFIRM_TIME = 0.18;  // s of consistent fitted motion
 constexpr double OUTPOST_DIRECTION_REVERSE_TIME = 0.30;  // s, stronger evidence to reverse
+constexpr double OUTPOST_CENTER_WINDOW = 0.25;  // s, margin for frame timing around the required span
+constexpr double OUTPOST_CENTER_MIN_SPAN = 0.20;  // s before anchoring
+constexpr double OUTPOST_CENTER_MAX_GAP = 0.10;  // s, gaps restart stability checks
+constexpr double OUTPOST_CENTER_MAX_DEVIATION = 0.06;  // m from the window mean
+constexpr double OUTPOST_CENTER_MAX_SPEED = 0.40;  // m/s
 }  // namespace
 
 Target::Target(
@@ -79,6 +84,13 @@ Target::Target(
 
   ekf_ = tools::ExtendedKalmanFilter(x0, P0, x_add);  //初始化滤波器（预测量、预测量协方差）
   enforce_outpost_radius();
+  if (is_outpost) {
+    ekf_.data["outpost_center_locked"] = 0.0;
+    ekf_.data["outpost_center_block_reason"] = 1.0;
+    ekf_.data["outpost_center_stable_s"] = 0.0;
+    ekf_.data["outpost_center_max_deviation"] = 0.0;
+    tools::logger()->info("[Target][Outpost] hard center anchor enabled; waiting for direction");
+  }
   update_outpost_direction({armor.xyz_in_world}, t);
 }
 
@@ -155,6 +167,13 @@ void Target::predict(double dt)
   };
   // clang-format on
 
+  if (name == ArmorName::outpost && outpost_center_locked_) {
+    enforce_outpost_center_anchor();
+    F(0, 1) = 0.0;
+    F(2, 3) = 0.0;
+    Q.topLeftCorner(4, 4).setZero();
+  }
+
   if (name == ArmorName::outpost) {
     // Do not extrapolate vertical motion, but keep the common height responsive to
     // pose/PnP drift. Relative plate heights adapt much more slowly (their own Q).
@@ -178,6 +197,7 @@ void Target::predict(double dt)
 
   ekf_.predict(F, Q, f);
   enforce_outpost_radius();
+  enforce_outpost_center_anchor();
 }
 
 void Target::update(const Armor & armor)
@@ -231,6 +251,7 @@ void Target::update(const Armor & armor)
   enforce_outpost_radius();
   clamp_outpost_height_offsets();
   enforce_outpost_rotation_speed();
+  enforce_outpost_center_anchor();
 }
 
 double Target::association_error(
@@ -355,6 +376,90 @@ bool Target::diverged() const
 
   tools::logger()->debug("[Target] r={:.3f}, l={:.3f}", ekf_.x[8], ekf_.x[9]);
   return true;
+}
+
+void Target::enforce_outpost_center_anchor()
+{
+  if (name != ArmorName::outpost || !outpost_center_locked_) return;
+  ekf_.x[0] = outpost_center_anchor_.x();
+  ekf_.x[2] = outpost_center_anchor_.y();
+  ekf_.x[1] = ekf_.x[3] = 0.0;
+  // Remove both variances and cross covariances: observations cannot move the anchor.
+  for (int i = 0; i < 4; ++i) {
+    ekf_.P.row(i).setZero();
+    ekf_.P.col(i).setZero();
+  }
+}
+
+void Target::update_outpost_center_anchor(std::chrono::steady_clock::time_point t)
+{
+  if (name != ArmorName::outpost || armor_num_ != 3) return;
+  ekf_.data["outpost_center_locked"] = outpost_center_locked_ ? 1.0 : 0.0;
+  if (outpost_center_locked_) return;
+  if (!outpost_center_history_.empty() && t <= outpost_center_history_.back().first) return;
+
+  const Eigen::Vector2d center(ekf_.x[0], ekf_.x[2]);
+  const double speed = std::hypot(ekf_.x[1], ekf_.x[3]);
+  ekf_.data["outpost_center_speed"] = speed;
+  ekf_.data["outpost_center_check_nis"] = ekf_.last_nis;
+  auto block = [&](int reason) {
+    // 0=locked, 1=direction unknown, 2=invalid state, 3=NIS,
+    // 4=center speed, 5=collecting samples, 6=center spread.
+    ekf_.data["outpost_center_block_reason"] = reason;
+    if (outpost_center_block_reason_ != reason) {
+      tools::logger()->debug(
+        "[Target][Outpost] center lock waiting: reason={}, speed={:.3f}, NIS={:.2f}",
+        reason, speed, ekf_.last_nis);
+      outpost_center_block_reason_ = reason;
+    }
+  };
+  // Direction confirmation alone is not evidence that the center has settled.
+  if (outpost_rotation_direction_ == 0 || !ekf_.x.allFinite() || !ekf_.P.allFinite() ||
+      !std::isfinite(ekf_.last_nis) || ekf_.last_nis > 9.48 ||
+      speed > OUTPOST_CENTER_MAX_SPEED) {
+    outpost_center_history_.clear();
+    ekf_.data["outpost_center_stable_s"] = 0.0;
+    ekf_.data["outpost_center_max_deviation"] = 0.0;
+    block(outpost_rotation_direction_ == 0 ? 1 :
+      (!ekf_.x.allFinite() || !ekf_.P.allFinite()) ? 2 :
+      (!std::isfinite(ekf_.last_nis) || ekf_.last_nis > 9.48) ? 3 : 4);
+    return;
+  }
+  if (!outpost_center_history_.empty() &&
+      tools::delta_time(t, outpost_center_history_.back().first) > OUTPOST_CENTER_MAX_GAP)
+    outpost_center_history_.clear();
+
+  outpost_center_history_.emplace_back(t, center);
+  while (tools::delta_time(t, outpost_center_history_.front().first) > OUTPOST_CENTER_WINDOW)
+    outpost_center_history_.pop_front();
+
+  Eigen::Vector2d mean = Eigen::Vector2d::Zero();
+  for (const auto & sample : outpost_center_history_) mean += sample.second;
+  mean /= static_cast<double>(outpost_center_history_.size());
+  double max_deviation = 0.0;
+  for (const auto & sample : outpost_center_history_)
+    max_deviation = std::max(max_deviation, (sample.second - mean).norm());
+  const double span = tools::delta_time(t, outpost_center_history_.front().first);
+  ekf_.data["outpost_center_stable_s"] = span;
+  ekf_.data["outpost_center_max_deviation"] = max_deviation;
+  if (outpost_center_history_.size() < 5 || span < OUTPOST_CENTER_MIN_SPAN) {
+    block(5);
+    return;
+  }
+  if (max_deviation > OUTPOST_CENTER_MAX_DEVIATION) {
+    block(6);
+    return;
+  }
+
+  outpost_center_anchor_ = mean;
+  outpost_center_locked_ = true;
+  enforce_outpost_center_anchor();
+  ekf_.data["outpost_center_locked"] = 1.0;
+  ekf_.data["outpost_center_block_reason"] = 0.0;
+  ekf_.data["outpost_center_anchor_x"] = mean.x();
+  ekf_.data["outpost_center_anchor_y"] = mean.y();
+  tools::logger()->info(
+    "[Target][Outpost] center locked at ({:.3f}, {:.3f}) m", mean.x(), mean.y());
 }
 
 bool Target::convergened()

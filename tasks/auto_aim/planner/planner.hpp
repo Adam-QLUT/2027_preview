@@ -12,8 +12,8 @@
 
 namespace auto_aim
 {
-constexpr double DT = 0.007;
-constexpr int HALF_HORIZON = 50;
+constexpr double DT = 0.005;
+constexpr int HALF_HORIZON = 100;
 constexpr int HORIZON = HALF_HORIZON * 2;
 
 using Trajectory = Eigen::Matrix<double, 4, HORIZON>;  // yaw, yaw_vel, pitch, pitch_vel

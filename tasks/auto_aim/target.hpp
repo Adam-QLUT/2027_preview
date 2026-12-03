@@ -38,6 +38,8 @@ public:
   // One batch per image timestamp, containing IMU-compensated PnP positions.
   void update_outpost_direction(
     const std::vector<Eigen::Vector3d> & positions, std::chrono::steady_clock::time_point t);
+  // Call once after all successful armor updates for an image.
+  void update_outpost_center_anchor(std::chrono::steady_clock::time_point t);
 
   Eigen::VectorXd ekf_x() const;
   const tools::ExtendedKalmanFilter & ekf() const;
@@ -78,6 +80,12 @@ private:
   int outpost_direction_candidate_ = 0;
   int outpost_last_trend_ = 0;
   double outpost_direction_evidence_ = 0.0;
+  bool outpost_center_locked_ = false;
+  int outpost_center_block_reason_ = -1;
+  Eigen::Vector2d outpost_center_anchor_ = Eigen::Vector2d::Zero();
+  std::deque<std::pair<std::chrono::steady_clock::time_point, Eigen::Vector2d>>
+    outpost_center_history_;
+  void enforce_outpost_center_anchor();
   void enforce_outpost_radius();
   void initialize_outpost_height(const Armor & armor, int id);
   void clamp_outpost_height_offsets();

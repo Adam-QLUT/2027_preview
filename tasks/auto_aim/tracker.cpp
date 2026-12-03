@@ -279,6 +279,7 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
   // Direction consumes one timestamped PnP batch; EKF may still fuse every plate.
   target_.update_outpost_direction(positions, t);
   for (const auto * armor : solved_armors) target_.update(*armor);
+  if (!solved_armors.empty()) target_.update_outpost_center_anchor(t);
 
   return !solved_armors.empty();
 }
