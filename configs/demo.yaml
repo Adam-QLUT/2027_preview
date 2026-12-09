@@ -44,6 +44,45 @@ min_detect_count: 5
 max_temp_lost_count: 15
 outpost_max_temp_lost_count: 75
 
+#####-----前哨站模型参数-----#####
+outpost:
+  radius: 0.2765 # m，旋转中心到装甲板中心的半径
+  rotation_speed: 1.884955592153876 # rad/s，识别转向后使用的固定角速度（0.6π）
+  translation_accel_variance: 10.0 # m²/s⁴，中心平移加速度过程噪声
+  angular_accel_variance_unconfirmed: 200.0 # rad²/s⁴，方向确认前的角加速度过程噪声
+  height_process_noise: 1.0e-5 # m²/s，两块非基准装甲板相对高度的随机游走噪声
+  center_height_process_noise: 1.0e-2 # m²/s，旋转中心高度的随机游走噪声
+  height_association_scale: 0.10 # m，高度差参与板号关联的归一化尺度
+  height_offset_min: 0.0 # m，装甲板相对高度差绝对值下限
+  height_offset_max: 0.21 # m，装甲板相对高度差绝对值上限
+  initial_covariance: [1, 64, 1, 64, 1, 81, 0.4, 100, 0, 0.04, 0.04] # 状态 [x,vx,y,vy,z,vz,a,w,r,dh1,dh2] 的初始方差
+  pnp:
+    max_gap: 0.15 # s，超过该观测间隔就重置方向拟合段
+    window: 0.25 # s，同一装甲板位置拟合窗口
+    min_span: 0.12 # s，拟合窗口最短有效时长
+    min_samples: 5 # 拟合所需最少样本数
+    min_motion: 0.02 # m，拟合窗口最小横向位移
+    min_speed: 0.08 # m/s，方向判定的最小横向速度
+    max_speed_scale: 2.0 # 最大拟合速度系数：scale × radius × rotation_speed
+    max_fit_rms: 0.02 # m，横向运动线性拟合最大均方根误差
+    min_range: 0.5 # m，方向判定所需最小水平距离
+    forward_weight: 0.2 # 选连续装甲板时前后向位移的权重
+    max_step_margin: 0.06 # m，连续装甲板每帧位移门限余量
+    max_step_speed_scale: 1.5 # 连续位移门限中的理论速度系数
+    switch_min_jump: 0.12 # m，认定发生切板所需的最小跳变量
+    switch_max_jump_radius_scale: 2.0 # 切板最大跳变距离的半径系数
+    switch_max_jump_margin: 0.12 # m，切板最大跳变距离额外余量
+  direction:
+    confirm_time: 0.18 # s，首次确认旋转方向所需的连续证据时间
+    reverse_time: 0.30 # s，确认反向并修正已有方向所需时间
+  center_lock:
+    window: 0.25 # s，圆心稳定性检查窗口
+    min_span: 0.20 # s，连续稳定至少该时长后锁定圆心
+    max_gap: 0.10 # s，观测中断超过该间隔就重新累计稳定时间
+    max_deviation: 0.06 # m，窗口内圆心样本到均值的最大偏差
+    max_speed: 0.40 # m/s，允许锁定的最大水平中心速度
+    min_samples: 5 # 锁定圆心所需的最少样本数
+
 #####-----aimer参数-----#####
 yaw_offset: -1 # degree -2.5
 pitch_offset: -1.4 # degree 2

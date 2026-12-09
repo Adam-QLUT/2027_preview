@@ -3,40 +3,18 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <stdexcept>
+
+#include <yaml-cpp/yaml.h>
 
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
 
 namespace auto_aim
 {
-namespace
-{
-constexpr double OUTPOST_RADIUS = 0.2765;                // m
-constexpr double OUTPOST_ROTATION_SPEED = 0.6 * CV_PI;  // 0.3 r/s
-constexpr double OUTPOST_HEIGHT_Q = 1e-5;  // m^2/s, relative-height random walk
-constexpr double OUTPOST_CENTER_HEIGHT_Q = 1e-2;  // m^2/s, common height follows pose/PnP drift
-constexpr double OUTPOST_HEIGHT_ERROR_SCALE = 0.10;     // m
-constexpr double OUTPOST_HEIGHT_MIN = 0;              // m
-constexpr double OUTPOST_HEIGHT_MAX = 0.21;              // m
-constexpr double OUTPOST_PNP_MAX_GAP = 0.15;  // s
-constexpr double OUTPOST_PNP_WINDOW = 0.25;  // s, same-plate regression window
-constexpr double OUTPOST_PNP_MIN_SPAN = 0.12;  // s
-constexpr double OUTPOST_PNP_MIN_MOTION = 0.02;  // m
-constexpr double OUTPOST_PNP_MIN_SPEED = 0.08;  // m/s
-constexpr double OUTPOST_PNP_MAX_SPEED = 2.0 * OUTPOST_RADIUS * OUTPOST_ROTATION_SPEED;
-constexpr double OUTPOST_PNP_MAX_RMS = 0.02;  // m
-constexpr double OUTPOST_DIRECTION_CONFIRM_TIME = 0.18;  // s of consistent fitted motion
-constexpr double OUTPOST_DIRECTION_REVERSE_TIME = 0.30;  // s, stronger evidence to reverse
-constexpr double OUTPOST_CENTER_WINDOW = 0.25;  // s, margin for frame timing around the required span
-constexpr double OUTPOST_CENTER_MIN_SPAN = 0.20;  // s before anchoring
-constexpr double OUTPOST_CENTER_MAX_GAP = 0.10;  // s, gaps restart stability checks
-constexpr double OUTPOST_CENTER_MAX_DEVIATION = 0.06;  // m from the window mean
-constexpr double OUTPOST_CENTER_MAX_SPEED = 0.40;  // m/s
-}  // namespace
-
 Target::Target(
   const Armor & armor, std::chrono::steady_clock::time_point t, double radius, int armor_num,
-  Eigen::VectorXd P0_dig, double v1, double v2)
+  Eigen::VectorXd P0_dig, double v1, double v2, const std::string & config_path)
 : name(armor.name),
   armor_type(armor.type),
   jumped(false),
@@ -52,7 +30,79 @@ Target::Target(
   switch_count_(0)
 {
   const bool is_outpost = name == ArmorName::outpost && armor_num_ == 3;
-  auto r = is_outpost ? OUTPOST_RADIUS : radius;
+  if (is_outpost && !config_path.empty()) {
+    auto yaml = YAML::LoadFile(config_path);
+    auto outpost = yaml["outpost"];
+    if (outpost.IsMap()) {
+      if (outpost["radius"].IsDefined()) outpost_config_.radius = outpost["radius"].as<double>();
+      if (outpost["rotation_speed"].IsDefined())
+        outpost_config_.rotation_speed = outpost["rotation_speed"].as<double>();
+      if (outpost["height_process_noise"].IsDefined())
+        outpost_config_.height_process_noise = outpost["height_process_noise"].as<double>();
+      if (outpost["center_height_process_noise"].IsDefined())
+        outpost_config_.center_height_process_noise = outpost["center_height_process_noise"].as<double>();
+      if (outpost["height_association_scale"].IsDefined())
+        outpost_config_.height_association_scale = outpost["height_association_scale"].as<double>();
+      if (outpost["height_offset_min"].IsDefined())
+        outpost_config_.height_offset_min = outpost["height_offset_min"].as<double>();
+      if (outpost["height_offset_max"].IsDefined())
+        outpost_config_.height_offset_max = outpost["height_offset_max"].as<double>();
+      if (outpost["translation_accel_variance"].IsDefined())
+        outpost_config_.translation_accel_variance = outpost["translation_accel_variance"].as<double>();
+      if (outpost["angular_accel_variance_unconfirmed"].IsDefined())
+        outpost_config_.angular_accel_variance_unconfirmed =
+          outpost["angular_accel_variance_unconfirmed"].as<double>();
+      if (outpost["initial_covariance"].IsDefined()) {
+        auto covariance = outpost["initial_covariance"];
+        if (!covariance.IsSequence() || covariance.size() != outpost_config_.initial_covariance.size())
+          throw std::runtime_error("outpost.initial_covariance must contain 11 values");
+        for (std::size_t i = 0; i < outpost_config_.initial_covariance.size(); ++i)
+          outpost_config_.initial_covariance[i] = covariance[i].as<double>();
+      }
+
+      auto pnp = outpost["pnp"];
+      if (pnp.IsMap()) {
+        if (pnp["max_gap"].IsDefined()) outpost_config_.pnp_max_gap = pnp["max_gap"].as<double>();
+        if (pnp["window"].IsDefined()) outpost_config_.pnp_window = pnp["window"].as<double>();
+        if (pnp["min_span"].IsDefined()) outpost_config_.pnp_min_span = pnp["min_span"].as<double>();
+        if (pnp["min_samples"].IsDefined()) outpost_config_.pnp_min_samples = pnp["min_samples"].as<int>();
+        if (pnp["min_motion"].IsDefined()) outpost_config_.pnp_min_motion = pnp["min_motion"].as<double>();
+        if (pnp["min_speed"].IsDefined()) outpost_config_.pnp_min_speed = pnp["min_speed"].as<double>();
+        if (pnp["max_speed_scale"].IsDefined()) outpost_config_.pnp_max_speed_scale = pnp["max_speed_scale"].as<double>();
+        if (pnp["max_fit_rms"].IsDefined()) outpost_config_.pnp_max_fit_rms = pnp["max_fit_rms"].as<double>();
+        if (pnp["min_range"].IsDefined()) outpost_config_.pnp_min_range = pnp["min_range"].as<double>();
+        if (pnp["forward_weight"].IsDefined()) outpost_config_.pnp_forward_weight = pnp["forward_weight"].as<double>();
+        if (pnp["max_step_margin"].IsDefined()) outpost_config_.pnp_max_step_margin = pnp["max_step_margin"].as<double>();
+        if (pnp["max_step_speed_scale"].IsDefined()) outpost_config_.pnp_max_step_speed_scale = pnp["max_step_speed_scale"].as<double>();
+        if (pnp["switch_min_jump"].IsDefined()) outpost_config_.pnp_switch_min_jump = pnp["switch_min_jump"].as<double>();
+        if (pnp["switch_max_jump_radius_scale"].IsDefined())
+          outpost_config_.pnp_switch_max_jump_radius_scale = pnp["switch_max_jump_radius_scale"].as<double>();
+        if (pnp["switch_max_jump_margin"].IsDefined())
+          outpost_config_.pnp_switch_max_jump_margin = pnp["switch_max_jump_margin"].as<double>();
+      }
+      auto direction = outpost["direction"];
+      if (direction.IsMap()) {
+        if (direction["confirm_time"].IsDefined())
+          outpost_config_.direction_confirm_time = direction["confirm_time"].as<double>();
+        if (direction["reverse_time"].IsDefined())
+          outpost_config_.direction_reverse_time = direction["reverse_time"].as<double>();
+      }
+      auto center = outpost["center_lock"];
+      if (center.IsMap()) {
+        if (center["window"].IsDefined()) outpost_config_.center_window = center["window"].as<double>();
+        if (center["min_span"].IsDefined()) outpost_config_.center_min_span = center["min_span"].as<double>();
+        if (center["max_gap"].IsDefined()) outpost_config_.center_max_gap = center["max_gap"].as<double>();
+        if (center["max_deviation"].IsDefined())
+          outpost_config_.center_max_deviation = center["max_deviation"].as<double>();
+        if (center["max_speed"].IsDefined()) outpost_config_.center_max_speed = center["max_speed"].as<double>();
+        if (center["min_samples"].IsDefined())
+          outpost_config_.center_min_samples = center["min_samples"].as<int>();
+      }
+      for (std::size_t i = 0; i < outpost_config_.initial_covariance.size(); ++i)
+        P0_dig[i] = outpost_config_.initial_covariance[i];
+    }
+  }
+  auto r = is_outpost ? outpost_config_.radius : radius;
   priority = armor.priority;
   const Eigen::VectorXd & xyz = armor.xyz_in_world;
   const Eigen::VectorXd & ypr = armor.ypr_in_world;
@@ -143,8 +193,9 @@ void Target::predict(double dt)
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
   double v1 = v1_, v2 = v2_;
   if (name == ArmorName::outpost) {
-    v1 = 10;  // 前哨站加速度方差
-    v2 = (outpost_rotation_direction_ == 0) ? 200 : 0.0;
+    v1 = outpost_config_.translation_accel_variance;
+    v2 = (outpost_rotation_direction_ == 0) ?
+      outpost_config_.angular_accel_variance_unconfirmed : 0.0;
   }
 
   auto a = dt * dt * dt * dt / 4;
@@ -182,8 +233,8 @@ void Target::predict(double dt)
     ekf_.P.row(5).setZero();
     ekf_.P.col(5).setZero();
     Q.block(4, 4, 2, 2).setZero();
-    Q(4, 4) = OUTPOST_CENTER_HEIGHT_Q * std::max(0.0, dt);
-    Q(9, 9) = Q(10, 10) = OUTPOST_HEIGHT_Q * std::max(0.0, dt);
+    Q(4, 4) = outpost_config_.center_height_process_noise * std::max(0.0, dt);
+    Q(9, 9) = Q(10, 10) = outpost_config_.height_process_noise * std::max(0.0, dt);
   }
 
   // 防止夹角求和出现异常值
@@ -264,7 +315,7 @@ double Target::association_error(
   if (
     name == ArmorName::outpost && id >= 0 && id < outpost_height_initialized_.size() &&
     outpost_height_initialized_[id]) {
-    error += std::abs(armor.xyz_in_world[2] - xyza[2]) / OUTPOST_HEIGHT_ERROR_SCALE;
+    error += std::abs(armor.xyz_in_world[2] - xyza[2]) / outpost_config_.height_association_scale;
   }
 
   return error;
@@ -296,7 +347,8 @@ void Target::clamp_outpost_height_offsets()
     const int state_index = (id == 1) ? 9 : 10;
     const double sign = ekf_.x[state_index] < 0.0 ? -1.0 : 1.0;
     const double magnitude = std::clamp(
-      std::abs(ekf_.x[state_index]), OUTPOST_HEIGHT_MIN, OUTPOST_HEIGHT_MAX);
+      std::abs(ekf_.x[state_index]), outpost_config_.height_offset_min,
+      outpost_config_.height_offset_max);
     ekf_.x[state_index] = sign * magnitude;
   }
 }
@@ -305,7 +357,7 @@ void Target::enforce_outpost_radius()
 {
   if (name != ArmorName::outpost || armor_num_ != 3) return;
 
-  ekf_.x[8] = OUTPOST_RADIUS;
+  ekf_.x[8] = outpost_config_.radius;
   ekf_.P.row(8).setZero();
   ekf_.P.col(8).setZero();
 }
@@ -416,7 +468,7 @@ void Target::update_outpost_center_anchor(std::chrono::steady_clock::time_point 
   // Direction confirmation alone is not evidence that the center has settled.
   if (outpost_rotation_direction_ == 0 || !ekf_.x.allFinite() || !ekf_.P.allFinite() ||
       !std::isfinite(ekf_.last_nis) || ekf_.last_nis > 9.48 ||
-      speed > OUTPOST_CENTER_MAX_SPEED) {
+      speed > outpost_config_.center_max_speed) {
     outpost_center_history_.clear();
     ekf_.data["outpost_center_stable_s"] = 0.0;
     ekf_.data["outpost_center_max_deviation"] = 0.0;
@@ -426,11 +478,11 @@ void Target::update_outpost_center_anchor(std::chrono::steady_clock::time_point 
     return;
   }
   if (!outpost_center_history_.empty() &&
-      tools::delta_time(t, outpost_center_history_.back().first) > OUTPOST_CENTER_MAX_GAP)
+      tools::delta_time(t, outpost_center_history_.back().first) > outpost_config_.center_max_gap)
     outpost_center_history_.clear();
 
   outpost_center_history_.emplace_back(t, center);
-  while (tools::delta_time(t, outpost_center_history_.front().first) > OUTPOST_CENTER_WINDOW)
+  while (tools::delta_time(t, outpost_center_history_.front().first) > outpost_config_.center_window)
     outpost_center_history_.pop_front();
 
   Eigen::Vector2d mean = Eigen::Vector2d::Zero();
@@ -442,11 +494,13 @@ void Target::update_outpost_center_anchor(std::chrono::steady_clock::time_point 
   const double span = tools::delta_time(t, outpost_center_history_.front().first);
   ekf_.data["outpost_center_stable_s"] = span;
   ekf_.data["outpost_center_max_deviation"] = max_deviation;
-  if (outpost_center_history_.size() < 5 || span < OUTPOST_CENTER_MIN_SPAN) {
+  if (outpost_center_history_.size() <
+        static_cast<std::size_t>(outpost_config_.center_min_samples) ||
+      span < outpost_config_.center_min_span) {
     block(5);
     return;
   }
-  if (max_deviation > OUTPOST_CENTER_MAX_DEVIATION) {
+  if (max_deviation > outpost_config_.center_max_deviation) {
     block(6);
     return;
   }
@@ -485,7 +539,7 @@ void Target::update_outpost_direction(
 
   std::vector<Eigen::Vector2d> candidates;
   for (const auto & position : positions) {
-    if (position.allFinite() && position.head<2>().norm() > 0.5)
+    if (position.allFinite() && position.head<2>().norm() > outpost_config_.pnp_min_range)
       candidates.push_back(position.head<2>());
   }
   if (candidates.empty()) return;
@@ -517,7 +571,7 @@ void Target::update_outpost_direction(
   ekf_.data["outpost_pnp_fit_rms"] = 0.0;
   ekf_.data["outpost_pnp_switch"] = 0.0;
   const double dt = outpost_position_valid_ ? tools::delta_time(t, outpost_position_time_) : 0.0;
-  if (!outpost_position_valid_ || dt > OUTPOST_PNP_MAX_GAP) {
+  if (!outpost_position_valid_ || dt > outpost_config_.pnp_max_gap) {
     reset_evidence();
     start_segment(nearest);
     publish();
@@ -529,17 +583,22 @@ void Target::update_outpost_direction(
   const Eigen::Vector2d forward(-outpost_right_axis_.y(), outpost_right_axis_.x());
   auto continuity_error = [&](const Eigen::Vector2d & position) {
     const Eigen::Vector2d delta = position - outpost_previous_position_;
-    return std::hypot(delta.dot(outpost_right_axis_), 0.2 * delta.dot(forward));
+    return std::hypot(
+      delta.dot(outpost_right_axis_), outpost_config_.pnp_forward_weight * delta.dot(forward));
   };
   const auto selected = *std::min_element(
     candidates.begin(), candidates.end(),
     [&](const auto & a, const auto & b) { return continuity_error(a) < continuity_error(b); });
-  const double max_step = 0.06 + 1.5 * OUTPOST_RADIUS * OUTPOST_ROTATION_SPEED * dt;
+  const double max_step = outpost_config_.pnp_max_step_margin +
+    outpost_config_.pnp_max_step_speed_scale * outpost_config_.radius *
+      outpost_config_.rotation_speed * dt;
   if (continuity_error(selected) > max_step) {
     const double jump = (nearest - outpost_previous_position_).dot(outpost_right_axis_);
     const int jump_direction = jump < 0.0 ? 1 : -1;
-    const bool confirms_trend = std::abs(jump) > 0.12 &&
-      std::abs(jump) < 2.0 * OUTPOST_RADIUS + 0.12 && jump_direction == outpost_last_trend_;
+    const bool confirms_trend = std::abs(jump) > outpost_config_.pnp_switch_min_jump &&
+      std::abs(jump) < outpost_config_.pnp_switch_max_jump_radius_scale *
+        outpost_config_.radius + outpost_config_.pnp_switch_max_jump_margin &&
+      jump_direction == outpost_last_trend_;
     // A jump can preserve existing trend evidence, but never establish direction.
     if (!confirms_trend) reset_evidence();
     ekf_.data["outpost_pnp_switch"] = confirms_trend ? jump_direction : 0;
@@ -551,11 +610,13 @@ void Target::update_outpost_direction(
   outpost_previous_position_ = selected;
   outpost_position_time_ = t;
   outpost_position_history_.emplace_back(t, selected);
-  while (tools::delta_time(t, outpost_position_history_.front().first) > OUTPOST_PNP_WINDOW)
+  while (tools::delta_time(t, outpost_position_history_.front().first) > outpost_config_.pnp_window)
     outpost_position_history_.pop_front();
   const auto & first = outpost_position_history_.front();
   const double span = tools::delta_time(t, first.first);
-  if (outpost_position_history_.size() < 5 || span < OUTPOST_PNP_MIN_SPAN) {
+  if (outpost_position_history_.size() <
+        static_cast<std::size_t>(outpost_config_.pnp_min_samples) ||
+      span < outpost_config_.pnp_min_span) {
     publish();
     return;
   }
@@ -585,9 +646,11 @@ void Target::update_outpost_direction(
   const double motion = (selected - first.second).dot(outpost_right_axis_);
   ekf_.data["outpost_pnp_lateral_velocity"] = slope;
   ekf_.data["outpost_pnp_fit_rms"] = rms;
-  if (std::abs(slope) < OUTPOST_PNP_MIN_SPEED || std::abs(slope) > OUTPOST_PNP_MAX_SPEED ||
-      std::abs(motion) < OUTPOST_PNP_MIN_MOTION ||
-      slope * motion <= 0.0 || rms > OUTPOST_PNP_MAX_RMS) {
+  if (std::abs(slope) < outpost_config_.pnp_min_speed ||
+      std::abs(slope) > outpost_config_.pnp_max_speed_scale * outpost_config_.radius *
+        outpost_config_.rotation_speed ||
+      std::abs(motion) < outpost_config_.pnp_min_motion || slope * motion <= 0.0 ||
+      rms > outpost_config_.pnp_max_fit_rms) {
     reset_evidence();
     publish();
     return;
@@ -602,7 +665,7 @@ void Target::update_outpost_direction(
   }
   outpost_direction_evidence_ += dt;
   const double required = outpost_rotation_direction_ == 0 ?
-    OUTPOST_DIRECTION_CONFIRM_TIME : OUTPOST_DIRECTION_REVERSE_TIME;
+    outpost_config_.direction_confirm_time : outpost_config_.direction_reverse_time;
   outpost_direction_evidence_ = std::min(outpost_direction_evidence_, required);
   if (outpost_direction_evidence_ >= required && outpost_rotation_direction_ != direction) {
     tools::logger()->info(
@@ -617,7 +680,7 @@ void Target::update_outpost_direction(
 void Target::enforce_outpost_rotation_speed()
 {
   if (name == ArmorName::outpost && outpost_rotation_direction_ != 0) {
-    ekf_.x[7] = outpost_rotation_direction_ * OUTPOST_ROTATION_SPEED;
+    ekf_.x[7] = outpost_rotation_direction_ * outpost_config_.rotation_speed;
     ekf_.P.row(7).setZero();
     ekf_.P.col(7).setZero();
   }

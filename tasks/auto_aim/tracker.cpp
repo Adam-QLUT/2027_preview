@@ -16,6 +16,7 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   temp_lost_count_(0),
   state_{"lost"},
   pre_state_{"lost"},
+  config_path_{config_path},
   last_timestamp_(std::chrono::steady_clock::now()),
   omni_target_priority_{ArmorPriority::fifth}
 {
@@ -244,9 +245,8 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   // 根据兵种优化初始化参数
   
   if (armor.name == ArmorName::outpost) {
-    // l/h are the two unknown armor height offsets relative to the first observed armor.
     Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 81, 0.4, 100, 0, 4e-2, 4e-2}};
-    target_ = Target(armor, t, 0.2765, 3, P0_dig, v1_, v2_);
+    target_ = Target(armor, t, 0.2765, 3, P0_dig, v1_, v2_, config_path_);
   }
   //基地
   else if (armor.name == ArmorName::base) {
