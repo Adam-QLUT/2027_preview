@@ -1,7 +1,9 @@
 #include <fmt/core.h>
 
 #include <chrono>
+#include <cmath>
 #include <fstream>
+#include <sstream>
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
 
@@ -36,6 +38,13 @@ int main(int argc, char * argv[])
   auto start_index = cli.get<int>("start-index");
   auto end_index = cli.get<int>("end-index");
 
+  if (!cli.check() || input_path.empty() || start_index < 0 ||
+      end_index < 0 || (end_index > 0 && end_index < start_index)) {
+    cli.printErrors();
+    cli.printMessage();
+    return 1;
+  }
+
   tools::Plotter plotter;
   tools::Exiter exiter;
 
@@ -43,6 +52,11 @@ int main(int argc, char * argv[])
   auto text_path = fmt::format("{}.txt", input_path);
   cv::VideoCapture video(video_path);
   std::ifstream text(text_path);
+
+  if (!video.isOpened() || !text.is_open()) {
+    tools::logger()->error("Cannot open replay pair: {} and {}", video_path, text_path);
+    return 1;
+  }
 
   auto_buff::Buff_Detector detector(config_path);
   auto_buff::Solver solver(config_path);
@@ -53,24 +67,37 @@ int main(int argc, char * argv[])
   cv::Mat img, drawing;
   auto t0 = std::chrono::steady_clock::now();
 
-  io::Command last_command;
-  double last_t = -1;
-
-  video.set(cv::CAP_PROP_POS_FRAMES, start_index);
-  for (int i = 0; i < start_index; i++) {
-    double t, w, x, y, z;
-    text >> t >> w >> x >> y >> z;
-  }
-
-  for (int frame_count = start_index; !exiter.exit(); frame_count++) {
+  double previous_time = -1;
+  for (int frame_count = 0; !exiter.exit(); ++frame_count) {
     if (end_index > 0 && frame_count > end_index) break;
+    if (!video.grab()) {
+      if (frame_count <= start_index || text.peek() != std::char_traits<char>::eof()) {
+        tools::logger()->error("Missing video frame {}", frame_count);
+        return 1;
+      }
+      break;
+    }
 
-    video.read(img);
-    if (img.empty()) break;
-
+    std::string line, extra;
+    std::getline(text, line);
+    std::istringstream row(line);
     double t, w, x, y, z;
-    text >> t >> w >> x >> y >> z;
-    auto timestamp = t0 + std::chrono::microseconds(int(t * 1e6));
+    if (!(row >> t >> w >> x >> y >> z) || (row >> extra) ||
+        !std::isfinite(t) || t < 0 || t <= previous_time ||
+        !(t < std::chrono::duration<double>(std::chrono::steady_clock::time_point::max() - t0).count()) ||
+        !std::isfinite(w) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        (w == 0 && x == 0 && y == 0 && z == 0)) {
+      tools::logger()->error("Invalid or missing IMU record at frame {}", frame_count);
+      return 1;
+    }
+    previous_time = t;
+    if (frame_count < start_index) continue;
+    if (!video.retrieve(img) || img.empty()) {
+      tools::logger()->error("Cannot decode video frame {}", frame_count);
+      return 1;
+    }
+    auto timestamp = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(t));
 
     /// 自瞄核心逻辑
 
@@ -95,41 +122,20 @@ int main(int argc, char * argv[])
     // data["bullet_speed"] = cboard.bullet_speed;
 
     // buff原始观测数据 + 检测点绘制：只依赖“本帧有检测”
+    data["pnp_ok"] = power_runes.has_value() && power_runes->pnp_ok;
     if (power_runes.has_value()) {
       auto & p = power_runes.value();
-      data["buff_R_yaw"] = p.ypd_in_world[0];
-      data["buff_R_pitch"] = p.ypd_in_world[1];
-      data["buff_R_dis"] = p.ypd_in_world[2];
-      data["buff_yaw"] = p.ypr_in_world[0] * 57.3;
-      data["buff_pitch"] = p.ypr_in_world[1] * 57.3;
-      data["buff_roll"] = p.ypr_in_world[2] * 57.3;
-
-      // 显示
       for (int i = 0; i < 4; i++) tools::draw_point(img, p.target().points[i]);
       tools::draw_point(img, p.target().center, {0, 0, 255}, 3);
       tools::draw_point(img, p.r_center, {0, 0, 255}, 3);
 
-      // 重投影对比：需要跟踪状态；丢帧时没有当前角点，整段不画
-      if (!target.is_unsolve()) {
-        // 当前帧target更新后buff
-        auto Rxyz_in_world_now = target.point_buff2world(Eigen::Vector3d(0.0, 0.0, 0.0));
-        auto image_points =
-          solver.reproject_buff(Rxyz_in_world_now, target.ekf_x()[4], target.ekf_x()[5]);
-        tools::draw_points(
-          img, std::vector<cv::Point2f>(image_points.begin(), image_points.begin() + 4),
-          {0, 255, 0});
-        tools::draw_points(
-          img, std::vector<cv::Point2f>(image_points.begin() + 4, image_points.end()), {0, 255, 0});
-
-        // buff瞄准位置(预测)
-        auto Rxyz_in_world_pre = target.point_buff2world(Eigen::Vector3d(0.0, 0.0, 0.0));
-        image_points =
-          solver.reproject_buff(Rxyz_in_world_pre, target_copy.ekf_x()[4], target_copy.ekf_x()[5]);
-        tools::draw_points(
-          img, std::vector<cv::Point2f>(image_points.begin(), image_points.begin() + 4),
-          {255, 0, 0});
-        tools::draw_points(
-          img, std::vector<cv::Point2f>(image_points.begin() + 4, image_points.end()), {255, 0, 0});
+      if (p.pnp_ok) {
+        data["buff_R_yaw"] = p.blade_ypd_in_world[0];
+        data["buff_R_pitch"] = p.blade_ypd_in_world[1];
+        data["buff_R_dis"] = p.blade_ypd_in_world[2];
+        data["buff_yaw"] = p.ypr_in_world[0] * 57.3;
+        data["buff_pitch"] = p.ypr_in_world[1] * 57.3;
+        data["buff_roll"] = p.ypr_in_world[2] * 57.3;
       }
     }
 
@@ -168,11 +174,12 @@ int main(int argc, char * argv[])
     cv::imshow("result", img);
 
     int key = cv::waitKey(1);
-    if (key == 'q') break;
-    while (key == ' ') {
-      int y = cv::waitKey(30);
-      if (y == 'q') break;
+    if (key == ' ') {
+      do {
+        key = cv::waitKey(30);
+      } while (!exiter.exit() && key != ' ' && key != 'q');
     }
+    if (key == 'q') break;
   }
   cv::destroyAllWindows();
   text.close();  // 关闭文件

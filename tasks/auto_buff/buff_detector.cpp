@@ -21,7 +21,13 @@ Buff_Detector::Buff_Detector(const std::string & config) : status_(LOSE), lose_(
   try {
     auto yaml = YAML::LoadFile(config);
     model_path = yaml["rune_model"]["path"].as<std::string>();
-    rune_model_ = std::make_unique<RuneModel>(model_path, "sync", "openvino", "GPU");
+    // device 可由 rune_model.device 覆盖，缺省仍为 GPU（机器人上行为不变）。
+    // 无 Intel 集显 OpenCL 的开发机写 CPU 即可离线验证识别效果。
+    const auto device = yaml["rune_model"]["device"].as<std::string>("GPU");
+    // 大/小符模式，对应 RP-26Rune 的 AimMode：any(默认) | small | big
+    const auto mode = yaml["rune_model"]["mode"].as<std::string>("any");
+    rune_mode_ = (mode == "small") ? 1 : ((mode == "big") ? 2 : 0);
+    rune_model_ = std::make_unique<RuneModel>(model_path, "sync", "openvino", device);
   } catch (const std::exception & e) {
     // 模型缺失 / device 不可用 / 形状不匹配等：不要让整个程序 terminate
     tools::logger()->error(
@@ -67,18 +73,25 @@ std::optional<PowerRune> Buff_Detector::detect(cv::Mat & bgr_img)
     return std::nullopt;
   }
 
-  // 只接受已激活的扇叶（class 1/2）。class 0 是"未激活"，模型同样会以高置信度输出；
-  // 拿它做 PnP/跟踪会瞄准一片没亮的叶（相邻叶中心相距约 0.82 m）。
-  // SZU 后处理已按 score 降序，find_if 得到的即置信度最高的激活叶。
-  const auto activated = std::find_if(
-    results.begin(), results.end(), [](const NetRuneResult & res) { return res.class_id > 0; });
-  if (activated == results.end()) {
+  // 类别映射（对齐 RP-26Rune 的 map_class_for_mode）：
+  //   class 0（未激活）两种模式都接受——打符的第一步就是打未点亮的叶；
+  //   class 1（小符已激活）只在 small/any 模式接受；
+  //   class 2（大符已激活）只在 big/any 模式接受。
+  // SZU 后处理已按 score 降序，find_if 得到的即置信度最高的可用叶。
+  auto accept = [this](const NetRuneResult & res) {
+    if (res.class_id == 0) return true;
+    if (res.class_id == 1) return rune_mode_ != 2;
+    if (res.class_id == 2) return rune_mode_ != 1;
+    return false;
+  };
+  const auto picked = std::find_if(results.begin(), results.end(), accept);
+  if (picked == results.end()) {
     handle_lose();
     return std::nullopt;
   }
-  const auto & r = *activated;
+  const auto & r = *picked;
 
-  // 类别变化时打一行日志：1=小符已激活, 2=大符已激活（class 0 已在上方过滤）。
+  // 类别变化时打一行日志：0=未激活（靶心还在，需打），1=小符已激活，2=大符已激活。
   if (r.class_id != last_class_id_) {
     last_class_id_ = r.class_id;
     tools::logger()->info(
@@ -91,10 +104,15 @@ std::optional<PowerRune> Buff_Detector::detect(cv::Mat & bgr_img)
   const cv::Point2f point_r(r.point_R);
   std::vector<cv::Point2f> kpt = {top, left, bottom, right};
   std::vector<FanBlade> fanblades;
-  fanblades.emplace_back(FanBlade(kpt, point_r, _light));
+  // class 0 = 未激活叶（_unlight），其余为已点亮/已激活
+  const auto blade_type = (r.class_id == 0) ? _unlight : _light;
+  fanblades.emplace_back(FanBlade(kpt, point_r, blade_type));
 
   /// 生成PowerRune（r_center 直接使用模型输出的 R 字中心）
   PowerRune powerrune(fanblades, point_r, last_powerrune_);
+  // 保留网络类别：PowerRune 构造函数会把 fanblades[0].type 改成 _target，
+  // 下游要区分"未激活/已激活"请读 class_id（或 is_inactive()）。
+  powerrune.class_id = r.class_id;
 
   /// 双候选收集：取与主候选同类别、置信度次高的另一片叶。
   /// 大符切换期两叶短暂同亮，此时 results[1] 是另一片亮叶；相位引擎用双候选
