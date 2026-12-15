@@ -89,6 +89,7 @@ void BigRuneTracker::update(const PowerRune & pr, std::chrono::steady_clock::tim
 
   // calculate_motion 的返回值即 m_is_motion_model_vaild（唯一可靠的有效性来源：
   // prepare_date 每次拟合都会无条件刷新 reference_timestamp，不能用 != 0 判断）
+  const size_t candidates_n = candidates.size();
   model_valid_ = filter_->calculate_motion(std::move(candidates));
   has_target_ = true;
   latest_candidate_ = std::move(main_storage);
@@ -102,6 +103,28 @@ void BigRuneTracker::update(const PowerRune & pr, std::chrono::steady_clock::tim
 
   lost_cn_ = 0;
   unsolvable_ = false;
+
+  // ---- 临时诊断：每 0.5 s 一行，定位跳变来源（验证完删除）----
+  {
+    const bool measured = pr.r_center_is_measured;
+    if (has_last_measured_ && measured != last_measured_) measured_flips_++;
+    last_measured_ = measured;
+    has_last_measured_ = true;
+    if (last_diag_ns_ == 0 || capture_ns - last_diag_ns_ >= 500000000LL) {
+      last_diag_ns_ = capture_ns;
+      const auto * f = filter_.get();
+      const double rate = f->diag_frames > 0
+                            ? static_cast<double>(f->diag_jumps) / static_cast<double>(f->diag_frames)
+                            : 0.0;
+      tools::logger()->info(
+        "[DIAG] nres={} pa={:+.3f} pb={:+.3f} idx={} nnd={:.3f} dlt={:.3f} measured={} "
+        "flips={} jump_rate={:.2f} frames={} resets={} model={}",
+        candidates_n, raw_phase_a_, raw_phase_b_, f->diag_target_index, f->diag_nn_dist,
+        f->diag_delta_phase,
+        measured ? 1 : 0, measured_flips_, rate, f->diag_frames, f->diag_resets,
+        model_valid_ ? 1 : 0);
+    }
+  }
 }
 
 void BigRuneTracker::update_lost(std::chrono::steady_clock::time_point capture_time)
@@ -128,10 +151,18 @@ double BigRuneTracker::continuous_phase() const
 
 double BigRuneTracker::predict_phase(double dt) const
 {
-  if (!model_valid_ || !filter_->has_tracked_target()) {
-    // 模型未建立：外推不可靠，返回当前观测相位（等效于"无提前量的当前点"，
-    // 与 HW 链路 CONVERGING 阶段的行为一致，aimer 至少能瞄住当前扇叶）
+  if (!filter_->has_tracked_target()) {
+    // 队列为空：还没有任何追踪目标，只能给观测相位
     return latest_candidate_.phase;
+  }
+  if (!model_valid_) {
+    // 模型无效但队列非空（拟合中途失败，或刚被判定异常跳变、重建途中）。
+    // 此处必须返回「连续相位」而不是观测相位：predict_aim_point 里
+    //   phase_back = predict_phase(dt) - (continuous_phase - phase)
+    // 若这里返回 [-π,π] 的观测相位，就是连续系与模系混用，会错 k×2π/5，
+    // aim 单帧飞到符心另一侧（实测 gap≈1.0 m）。返回 continuous_phase 时
+    // phase_back 恰好等于当前帧观测相位，语义是"瞄住当前扇叶、无提前量"。
+    return filter_->get_target().continuous_phase;
   }
 
   const auto & m = filter_->get_motion();
@@ -171,7 +202,25 @@ Eigen::Vector3d BigRuneTracker::predict_aim_point(double dt) const
   const Eigen::Vector3d dir =
     tgt.start_vector * std::cos(phase_back) + ns * std::sin(phase_back);
 
-  return tgt.rune_center + dir * radius_;
+  const Eigen::Vector3d aim = tgt.rune_center + dir * radius_;
+
+  // [AIM] 临时探针（验证完删除）：打掉时把相位链路的每个量都摊开，
+  // 用来判断大偏差是 offset、模型外推、还是 start/法向翻号造成的。
+  static int aim_probe = 0;
+  const double gap = (aim - tgt.armor_module_center).norm();
+  if (gap > 0.5 && (++aim_probe % 3) == 1) {
+    const double pred = predict_phase(dt);
+    const double d_phase = std::atan2(
+      tgt.rune_plane_world_normal.dot(tgt.start_vector.cross(dir)),
+      tgt.start_vector.dot(dir));
+    tools::logger()->info(
+      "[AIM] gap={:.2f} dt={:.3f} offset={:.3f} pb={:.3f} pred={:.3f} "
+      "tgt_ph={:.3f} tgt_cp={:.3f} d_ph={:.3f} r={:.3f} nz={:.3f}",
+      gap, dt, offset, phase_back, pred, tgt.phase, tgt.continuous_phase, d_phase, radius_,
+      tgt.rune_plane_world_normal.z());
+  }
+
+  return aim;
 }
 
 double BigRuneTracker::predict_roll(double dt) const
@@ -204,6 +253,7 @@ void BigRuneTracker::reset()
   unsolvable_ = true;
   raw_phase_a_ = raw_phase_b_ = 0.0;
   last_frame_time_ = 0;  // 回退 predict 基准到 tgt.capture_timestamp
+  last_diag_ns_ = 0;     // 诊断：重置输出节拍
 }
 
 }  // namespace auto_buff

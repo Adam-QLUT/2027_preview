@@ -1,6 +1,8 @@
 #include "buff_solver.hpp"
 
+#include <array>
 #include <cmath>
+#include <limits>
 
 #include "tools/logger.hpp"
 namespace auto_buff
@@ -146,6 +148,101 @@ void Solver::solve(std::optional<PowerRune> & ps) const
     }
   }
 
+  // ---- 槽位吸附：把检测框对齐到 5 个模型槽位 ----
+  // 大符 5 片扇叶在符面内均匀分布（半径 0.7 m，间隔 2π/5，绕 buff 系 x 轴）。
+  // 用 PnP 位姿 + 符心生成 5 个槽位的靶心模型点并投影到图像，把每个检测框中心
+  // 匹配到最近的槽位，再用模型点替换 PnP 解出的靶心。
+  // 目的：送进相位滤波器的候选，其"符心->靶心"方向严格相差 2π/5，
+  // resolve_track_after_phase_jump 里 k×2π/5 补偿的残差从实测的 5~7° 降到 0。
+  {
+    constexpr double kRuneRadius = 0.7;
+    constexpr double kSlotAngle = 6.283185307179586 / 5.0;
+
+    std::array<Eigen::Vector3d, 5> slot_armor_cam;
+    std::array<cv::Point2d, 5> slot_pix;
+    bool slot_ready = false;
+    {
+      // 槽位方向必须来自「观测靶心的径向」，不能用 PnP 位姿的 z 轴：
+      // 装甲板只有 114mm、9m 外 20~30px，平面 PnP 对绕法向的旋转角估计不可靠
+      // （IPPE 还带 180° 歧义），拿它生成槽位会把靶心钉死在空间里，相位不再随时间变。
+      // 半径用实测值而非硬编码 0.7，slot 0 才能与检测框中心重合。
+      const Eigen::Vector3d n_axis = R_buff2cam.col(0);
+      Eigen::Vector3d dir0 = xyz_in_camera - R_center_cam;
+      const double r_obs = dir0.norm();
+      const double radius =
+        (r_obs > 0.3 && r_obs < 1.2) ? r_obs : kRuneRadius;
+      dir0 -= n_axis * n_axis.dot(dir0);
+      if (dir0.norm() > 1e-6) {
+        dir0.normalize();
+        const Eigen::Vector3d tangent = n_axis.cross(dir0);
+        slot_ready = true;
+        for (int s = 0; s < 5; ++s) {
+          const double th = s * kSlotAngle;
+          const Eigen::Vector3d dir = dir0 * std::cos(th) + tangent * std::sin(th);
+          slot_armor_cam[s] = R_center_cam + dir * radius;
+          if (!cam_to_pix(slot_armor_cam[s], slot_pix[s])) {
+            slot_ready = false;
+            break;
+          }
+        }
+      }
+    }
+
+    int s_main = -1;
+    double d_main = 0.0;
+    if (slot_ready) {
+      // 最近 + 次近：最近距离小于次近的一半才认，自适应视距，不用调绝对像素阈值
+      auto match = [&](const cv::Point2f & c, int & best_slot, double & best_dist) -> bool {
+        int i1 = -1;
+        int i2 = -1;
+        double d1 = std::numeric_limits<double>::max();
+        double d2 = std::numeric_limits<double>::max();
+        for (int s = 0; s < 5; ++s) {
+          const double d = cv::norm(cv::Point2d(c.x, c.y) - slot_pix[s]);
+          if (d < d1) {
+            d2 = d1;
+            i2 = i1;
+            d1 = d;
+            i1 = s;
+          } else if (d < d2) {
+            d2 = d;
+            i2 = s;
+          }
+        }
+        (void)i2;
+        best_slot = i1;
+        best_dist = d1;
+        return i1 >= 0 && d1 < 0.5 * d2;
+      };
+
+      const cv::Point2f main_center = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25f;
+      if (match(main_center, s_main, d_main)) {
+        p.xyz_in_world = R_gimbal2world_ * (R_fix * slot_armor_cam[s_main] + t_camera2gimbal_);
+        p.ypd_in_world = tools::xyz2ypd(p.xyz_in_world);
+
+        p.extra_armor_centers_in_world.clear();
+        std::array<bool, 5> used{};
+        used[s_main] = true;
+        for (const auto & quad : p.extra_blades_pix) {
+          const cv::Point2f c = (quad[0] + quad[1] + quad[2] + quad[3]) * 0.25f;
+          int s = -1;
+          double d = 0.0;
+          if (!match(c, s, d) || used[s]) continue;
+          used[s] = true;
+          p.extra_armor_centers_in_world.emplace_back(
+            R_gimbal2world_ * (R_fix * slot_armor_cam[s] + t_camera2gimbal_));
+        }
+      }
+
+      static int slot_dbg = 0;
+      if (++slot_dbg % 100 == 0) {
+        tools::logger()->info(
+          "[BuffSolver] 槽位吸附 main_slot={} d={:.1f}px extra={}", s_main, d_main,
+          p.extra_armor_centers_in_world.size());
+      }
+    }
+  }
+
   // 所有字段（位姿、R 心、副候选）都已有效填充，标记本帧可用于跟踪。
   p.pnp_ok = true;
 }
@@ -174,6 +271,20 @@ bool Solver::r_center_by_ray(
   const double s = n.dot(t_buff2cam) / denom;
   if (!(s > 0.1 && s < 100.0)) return false;  // 交点在相机后方或远得离谱
   r_center_cam = s * ray;
+  return true;
+}
+
+// cam(前x左y上z) 单点 -> 像素。opencv 系为 (右x, 下y, 前z)，故 (X,Y,Z) = (-y, -z, x)
+bool Solver::cam_to_pix(const Eigen::Vector3d & p_cam, cv::Point2d & pix) const
+{
+  if (camera_matrix_.empty()) return false;
+  if (!(p_cam.x() > 0.1)) return false;  // 前向 z 必须为正（点在相机前方）
+  std::vector<cv::Point3d> obj{cv::Point3d(-p_cam.y(), -p_cam.z(), p_cam.x())};
+  std::vector<cv::Point2d> img;
+  cv::projectPoints(
+    obj, cv::Vec3d(0, 0, 0), cv::Vec3d(0, 0, 0), camera_matrix_, distort_coeffs_, img);
+  if (img.empty()) return false;
+  pix = img[0];
   return true;
 }
 

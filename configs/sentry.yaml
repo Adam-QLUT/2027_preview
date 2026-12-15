@@ -1,3 +1,5 @@
+run_mode: 3  # 打符模式：1 听电控 / 2 强制小符 / 3 强制大符
+
 enemy_color: "red"
 # enemy_color: "blue"
 
@@ -109,7 +111,7 @@ outpost:
 
 #####-----aimer参数-----#####
 yaw_offset: 0.9 # degree 偏置 (原-0.6偏左,右移0.9)
-pitch_offset: 3 # degree (原2偏高,降低1.2)
+pitch_offset: 0.5 # degree (原2偏高,降低1.2)
 fire_gap_time: 0.600 # s 两发子弹最小间隔，按哨兵实际射速调
 predict_time: 0.100  # s 预测时间
 comming_angle: 47
@@ -120,6 +122,9 @@ decision_speed: 1.5 # rad/s 决策速度阈值
 high_speed_delay_time: 0.032
 low_speed_delay_time: 0.03  # s
 outpost_delay_time: 0.3 # s 前哨站延迟
+debug: true 
+
+
 
 #####-----shooter参数-----#####
 first_tolerance: 2.2 # 近距离射击容差，degree
@@ -146,14 +151,13 @@ v2: 350 #角速度方差
 mode: 1
 
 #####-----工业相机标定参数-----#####
-R_gimbal2imubody: [1, 0, 0, 0, 1, 0, 0, 0, 1]
-
-# 重投影误差: 0.0296px
-camera_matrix: [1796.7051631424611, 0, 707.86139888664422, 0, 1794.8650483355925, 514.7564430977252, 0, 0, 1]
-distort_coeffs: [-0.053935005818347745, 0.099523851213960096, -0.0023468801956506758, 6.48251983705048e-05, 0]
+R_gimbal2imubody: [-1, 0, 0, 0, -1, 0, 0, 0, 1]
+# 重投影误差: 0.0620px
+camera_matrix: [1740.5363161481298, 0, 664.1903880468484, 0, 1739.7526411403182, 555.38605888356824, 0, 0, 1]
+distort_coeffs: [-0.060558750720745277, 0.071677319261589142, 0.00102465773126163, -0.0033962621118819123, 0]
 
 R_camera2gimbal: [0, 0, 1, -1, 0, 0, 0, -1, 0]
-t_camera2gimbal: [0.11994017, 0.0, 0.16147]
+t_camera2gimbal: [0.17414, 0.085, 0.04541]
 
 # ===== HW auto_buff 配置 =====
 hw_buff:

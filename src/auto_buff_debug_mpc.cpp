@@ -1,6 +1,8 @@
+#include <chrono>
 #include <fmt/format.h>
 
 #include <string>
+#include <yaml-cpp/yaml.h>
 
 #include "io/camera.hpp"
 #include "io/gimbal/gimbal.hpp"
@@ -48,6 +50,14 @@ int main(int argc, char * argv[])
   auto_buff::BigTarget big_target(config_path);
   auto_buff::Aimer aimer(config_path);
 
+  // 打符运行模式：1 听电控（2 小符 / 3 大符，其余停控）/ 2 强制小符 / 3 强制大符
+  int run_mode = 1;
+  {
+    auto ryaml = YAML::LoadFile(config_path);
+    run_mode = ryaml["run_mode"].as<int>(1);
+    tools::logger()->info("auto buff run_mode: {}", run_mode);
+  }
+
   cv::Mat img;
   Eigen::Quaterniond q;
   std::chrono::steady_clock::time_point t;
@@ -70,10 +80,17 @@ int main(int argc, char * argv[])
     }
 
     auto_buff::Target * target = nullptr;
-    if (gm == io::GimbalMode::SMALL_BUFF)
+    if (run_mode == 1) {
+      // 听电控：2 小符 / 3 大符，其余停控
+      if (gm == io::GimbalMode::SMALL_BUFF)
+        target = &small_target;
+      else if (gm == io::GimbalMode::BIG_BUFF)
+        target = &big_target;
+    } else if (run_mode == 2) {
       target = &small_target;
-    else if (gm == io::GimbalMode::BIG_BUFF)
+    } else if (run_mode == 3) {
       target = &big_target;
+    }
 
     if (target == nullptr) {
       gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
@@ -127,6 +144,40 @@ int main(int argc, char * argv[])
         auto Rxyz_in_world_now = target->point_buff2world(Eigen::Vector3d(0.0, 0.0, 0.0));
         auto image_points =
           solver.reproject_buff(Rxyz_in_world_now, target->ekf_x()[4], target->ekf_x()[5]);
+        // [RPJ] 临时诊断（验证完删除）：两种 yaw 候选各自的框中心偏差 + 瞄准点
+        {
+          static auto last_rpj = std::chrono::steady_clock::now();
+          const auto now_rpj = std::chrono::steady_clock::now();
+          if (std::chrono::duration<double>(now_rpj - last_rpj).count() > 0.5) {
+            last_rpj = now_rpj;
+            const auto & y = p.ypr_in_world;
+            // FanBlade::center 是 R 点(符心)像素，不是装甲板中心；对比框必须用四点均值
+            const auto & tp = p.target().points;
+            const cv::Point2f dc =
+              tp.size() >= 4 ? (tp[0] + tp[1] + tp[2] + tp[3]) * 0.25f : p.target().center;
+            auto ctr = [](const std::vector<cv::Point2f> & v) -> cv::Point2f {
+              if (v.size() < 4) return cv::Point2f(0, 0);
+              return (v[0] + v[1] + v[2] + v[3]) * 0.25f;
+            };
+            const cv::Point2f c0 =
+              ctr(solver.reproject_buff(Rxyz_in_world_now, y[0], target->ekf_x()[5]));
+            const cv::Point2f c2 =
+              ctr(solver.reproject_buff(Rxyz_in_world_now, y[2], target->ekf_x()[5]));
+            const auto aim = tools::xyz2ypd(target->aim_point_world());
+            // 用「当前观测靶心」投影一版框：应与检测框重合，用来区分偏差来自
+            // aim_point 的相位，还是来自旋转。
+            const cv::Point2f co =
+              ctr(solver.reproject_buff(p.xyz_in_world, y[0], target->ekf_x()[5]));
+            const double gap =
+              (target->aim_point_world() - p.xyz_in_world).norm();
+            tools::logger()->info(
+              "[RPJ] det=({:.0f},{:.0f}) y0d=({:+.1f},{:+.1f}) y2d=({:+.1f},{:+.1f}) "
+              "obsd=({:+.1f},{:+.1f}) gap={:.3f} y0={:.2f} y2={:.2f} x5={:.2f} aim=({:.2f},{:.2f},{:.2f})",
+              dc.x, dc.y, c0.x - dc.x, c0.y - dc.y, c2.x - dc.x, c2.y - dc.y,
+              co.x - dc.x, co.y - dc.y, gap, y[0], y[2],
+              target->ekf_x()[5], aim[0], aim[1], aim[2]);
+          }
+        }
         // OBJECT_POINTS 现在是 4 角点（上/左/下/右），整组一次画出
         tools::draw_points(img, image_points, {0, 255, 0});
 

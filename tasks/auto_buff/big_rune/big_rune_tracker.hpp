@@ -108,6 +108,12 @@ private:
   // 预测基准必须换成本成员才能覆盖"最后一次检测 -> 当前帧"的相位。
   // reset() 清零后回退用 tgt.capture_timestamp。
   big_rune::Time last_frame_time_ = 0;
+
+  // ===== 临时诊断（验证完删除）=====
+  big_rune::Time last_diag_ns_ = 0;
+  bool last_measured_ = false;
+  bool has_last_measured_ = false;
+  long measured_flips_ = 0;
 };
 
 }  // namespace auto_buff

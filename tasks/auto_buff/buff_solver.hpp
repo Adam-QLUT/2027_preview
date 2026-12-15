@@ -54,6 +54,9 @@ private:
   bool r_center_by_ray(
     const cv::Point2f & r_center_px, const Eigen::Matrix3d & R_buff2cam,
     const Eigen::Vector3d & t_buff2cam, Eigen::Vector3d & r_center_cam) const;
+
+  // 相机系（前x左y上z）单点 -> 像素。点在相机后方返回 false。
+  bool cam_to_pix(const Eigen::Vector3d & p_cam, cv::Point2d & pix) const;
 };
 }  // namespace auto_buff
 #endif  // AUTO_AIM__SOLVER_HPP

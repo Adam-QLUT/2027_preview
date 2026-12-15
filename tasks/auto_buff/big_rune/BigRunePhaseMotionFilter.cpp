@@ -141,6 +141,7 @@ bool BigRunePhaseMotionFilter::try_update_motion_model()
     m_is_motion_model_vaild = false;
     m_jump_deque.clear();
     m_tracked_target_deque.clear();
+    diag_resets++;
     tools::logger()->error("[BigRunePhaseMotionFilter]高频地判定为目标跳变");
     return false;
   }
@@ -286,27 +287,32 @@ void BigRunePhaseMotionFilter::init_tracked_target_deque()
 int BigRunePhaseMotionFilter::choose_tracked_target(
   const std::vector<CandidateTarget> & ori_candidate_targets)
 {
-  // 选择目标的逻辑
-  // 如果只有一个目标:直接选择这个目标
-  // 如果有两个目标：选择在相位上更加领先的目标
-
+  // 选择追踪目标：取与"上一帧被跟踪靶心"世界系距离最近的候选。
+  //
+  // 不用 RP 原版的"旋转方向上谁领先"判据，原因：
+  // 那个判据的前提是"候选顺序帧间固定"且"候选相位差精确等于 2π/5 的整数倍"。
+  // RP 的候选由槽位号 + 模型点旋转生成，两个前提天然成立；
+  // Adam 侧候选直接取检测器 score 排序结果 + PnP 求交，顺序随分数抖动，
+  // 相位差实测 65°/137°/144°（不是 72° 的整数倍），判据退化成按噪声选。
+  //
+  // 判别余量：相邻叶间距 2*0.7*sin(36°) ≈ 0.82 m；1.94 rad/s、24 ms 一帧时
+  // 靶心位移 ≈ 3.3 cm；PnP 噪声 ≈ 2~3 cm。余量约 25 倍。
   int target_index = 0;
-  if (ori_candidate_targets.size() == 1) {
-    // 只有一个目标,直接选择这个目标
-    target_index = 0;
-  } else {
-    // 计算差角
-    const double delta_phase_between =
-      calculate_delta_phase<rad>(ori_candidate_targets[0].phase, ori_candidate_targets[1].phase);
-    if (delta_phase_between > 0) {
-      // 说明0在相位上超前
-      m_rotation_direction == RotationDirection::clockwise ? target_index = 0 : target_index = 1;
-    } else {
-      // 说明1在相位上超前
-      m_rotation_direction == RotationDirection::clockwise ? target_index = 1 : target_index = 0;
+  double best_dist = 0.0;
+  if (ori_candidate_targets.size() > 1 && !m_tracked_target_deque.empty()) {
+    const Eigen::Vector3d & anchor = m_tracked_target_deque.back().armor_module_center;
+    best_dist = (ori_candidate_targets[0].armor_module_center - anchor).norm();
+    for (size_t i = 1; i < ori_candidate_targets.size(); ++i) {
+      const double dist = (ori_candidate_targets[i].armor_module_center - anchor).norm();
+      if (dist < best_dist) {
+        best_dist = dist;
+        target_index = static_cast<int>(i);
+      }
     }
   }
 
+  diag_target_index = target_index;
+  diag_nn_dist = best_dist;
   return target_index;
 }
 
@@ -342,10 +348,12 @@ bool BigRunePhaseMotionFilter::is_phase_jump(const CandidateTarget & ori_candida
   // 计算和预测角度的误差
   const double delta_phase =
     std::fabs(calculate_delta_phase<rad>(predict_phase, ori_candidate_target.phase));
+  diag_delta_phase = delta_phase;
   if (delta_phase > cfg_.target_switch_threshold) {
+    diag_is_jump = true;
     return true;
   }
-
+  diag_is_jump = false;
   return false;
 }
 
@@ -381,6 +389,8 @@ void BigRunePhaseMotionFilter::update_tracked_target_deque()
   // 选择目标
   const int track_index = choose_tracked_target(m_ori_candidate_targets_deque.back());
   const bool is_jump = is_phase_jump(m_ori_candidate_targets_deque.back()[track_index]);
+  diag_frames++;
+  if (is_jump) diag_jumps++;
   m_jump_deque.emplace_back(
     Jump{is_jump, m_ori_candidate_targets_deque.back()[track_index].capture_timestamp});
 

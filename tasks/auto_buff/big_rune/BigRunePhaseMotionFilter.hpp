@@ -45,6 +45,15 @@ public:
   virtual const MotionModelParams get_motion() const;                        // 获取运动方程
   void set_rotation_direction(RotationDirection rotation_direction);         // 设置旋转方向
 
+  // ===== 临时诊断（定位跳变来源，验证完删除）=====
+  int diag_target_index = -1;     // 最近一帧 choose_tracked_target 的选择
+  double diag_delta_phase = 0.0;  // 最近一帧 |观测相位 - 预测相位|（rad）
+  bool diag_is_jump = false;      // 最近一帧的跳变判定
+  long diag_frames = 0;           // 实时帧计数（不含历史重放）
+  long diag_jumps = 0;            // 实时判跳变的帧数（不含历史重放）
+  long diag_resets = 0;           // need_reset 触发次数
+  double diag_nn_dist = 0.0;      // 最近邻选出时的世界系距离（m）
+
 protected:
   MotionFilterParams cfg_;  // 参数（RP 原版直读 J_POWER_RUNE，此处构造注入）
 

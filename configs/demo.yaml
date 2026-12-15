@@ -13,7 +13,7 @@ yolov5n_model_path: assets/Infantry-v5n-Release-20260725.xml
 yolov5_variant: yolov5n # original是原先的v5模型，yolov5n是2026深圳大学开源
 yolo26_confidence_threshold: 0.2
 yolo26_nms_threshold: 0.5
-device: CPU
+device: GPU
 min_confidence: 0.82
 use_traditional: false
 
